@@ -2,11 +2,18 @@
 
 from contextlib import contextmanager
 from types import SimpleNamespace
+import json
+import re
 import threading
 
 import pytest
+from icalendar import Calendar
 
 from ddl_agent import web
+from ddl_agent.models import ResolvedRecord
+from ddl_agent.output import export_outputs
+from ddl_agent.records import apply_overrides, record_identity
+from ddl_agent.settings import TZ
 from flask import Flask
 
 
@@ -52,6 +59,8 @@ def test_write_endpoints_require_token_when_configured(tmp_path, monkeypatch):
     assert client.post("/api/ddl/scan").status_code == 401
     assert client.delete("/api/ddl/sources/any").status_code == 401
     assert client.patch("/api/ddl/sources/any", json={"enabled": True}).status_code == 401
+    assert client.patch("/api/ddl/records/any", json={"status": "confirmed"}).status_code == 401
+    assert client.delete("/api/ddl/records/any").status_code == 401
     response = client.post(
         "/api/ddl/sources",
         json={"text": "监控微信「课程群」"},
@@ -337,3 +346,183 @@ def test_scan_worker_reports_busy_lock_without_running_cycle(tmp_path, monkeypat
 
     assert "设备锁被占用" in web._scan["error"]
     assert web._scan["running"] is False
+
+
+# ── 日程管理：删除 / 修改 / 确认 ──────────────────────────────
+
+def _seed_records(tmp_path):
+    records = [
+        ResolvedRecord(
+            task_name="作业一", course="COMP7503",
+            deadline_iso="2026-12-15T23:59:00+08:00", status="uncertain",
+            source="QQ / 作业群 (student_chat)", sources=["QQ / 作业群 (student_chat)"],
+            confidence=0.4, resolution_note="来源冲突",
+        ),
+        ResolvedRecord(
+            task_name="作业二", course=None,
+            deadline_iso="2026-12-20T23:59:00+08:00", status="confirmed",
+            source="微信 / 课程群 (student_chat)", sources=["微信 / 课程群 (student_chat)"],
+            confidence=0.95, resolution_note="单一来源",
+        ),
+    ]
+    out = tmp_path / "output"
+    export_outputs(records, out)
+    return out
+
+
+def _data_json(out):
+    return json.loads((out / "data.json").read_text(encoding="utf-8"))
+
+
+def _calendar_payload(out):
+    html = (out / "calendar.html").read_text(encoding="utf-8")
+    match = re.search(
+        r'<script id="payload" type="application/json">(.*?)</script>', html, re.S,
+    )
+    assert match
+    return json.loads(match.group(1))
+
+
+def _ics_events(out):
+    calendar = Calendar.from_ical((out / "deadlines.ics").read_bytes())
+    return [item for item in calendar.walk() if item.name == "VEVENT"]
+
+
+def _overrides(tmp_path):
+    return json.loads((tmp_path / "state" / "record_overrides.json").read_text(encoding="utf-8"))
+
+
+def _uncertain(client):
+    return next(r for r in client.get("/api/ddl").json["records"]
+                if r["status"] == "uncertain")
+
+
+def test_confirm_uncertain_record_updates_all_outputs(tmp_path, monkeypatch):
+    client = _client(tmp_path, monkeypatch)
+    out = _seed_records(tmp_path)
+    target = _uncertain(client)
+    assert len(_ics_events(out)) == 1  # 只有已确认记录进入日历
+
+    response = client.patch(f"/api/ddl/records/{target['id']}", json={"status": "confirmed"})
+
+    assert response.status_code == 200
+    updated = next(r for r in response.json["records"] if r["id"] == target["id"])
+    assert updated["status"] == "confirmed"
+    assert next(r for r in _data_json(out)["records"] if r["id"] == target["id"])["status"] == "confirmed"
+    events = _ics_events(out)
+    assert len(events) == 2
+    assert any("作业一" in str(event.get("SUMMARY")) for event in events)
+    calendar_records = {r["id"]: r for r in _calendar_payload(out)["records"]}
+    assert calendar_records[target["id"]]["status"] == "confirmed"
+    assert _overrides(tmp_path)["edits"][target["id"]]["status"] == "confirmed"
+
+
+def test_edit_uncertain_record_then_confirm(tmp_path, monkeypatch):
+    client = _client(tmp_path, monkeypatch)
+    out = _seed_records(tmp_path)
+    target = _uncertain(client)
+
+    edited = client.patch(f"/api/ddl/records/{target['id']}", json={
+        "task_name": "作业一（改）", "course": "COMP7503", "deadline": "2026-12-16T18:00",
+    })
+    assert edited.status_code == 200
+    item = next(r for r in edited.json["records"] if r["id"] == target["id"])
+    assert item["task_name"] == "作业一（改）"
+    assert item["deadline"] == "2026-12-16T18:00:00+08:00"
+    assert item["status"] == "uncertain"
+    assert all("作业一（改）" not in str(event.get("SUMMARY")) for event in _ics_events(out))
+
+    confirmed = client.patch(f"/api/ddl/records/{target['id']}", json={"status": "confirmed"})
+    assert confirmed.status_code == 200
+    event = next(e for e in _ics_events(out) if "作业一（改）" in str(e.get("SUMMARY")))
+    assert event.decoded("DTSTART").astimezone(TZ).strftime("%Y-%m-%d %H:%M") == "2026-12-16 18:00"
+    calendar_record = next(r for r in _calendar_payload(out)["records"] if r["id"] == target["id"])
+    assert calendar_record["task_name"] == "作业一（改）"
+
+
+def test_delete_record_removes_from_data_json_ics_and_calendar(tmp_path, monkeypatch):
+    client = _client(tmp_path, monkeypatch)
+    out = _seed_records(tmp_path)
+    target = next(r for r in client.get("/api/ddl").json["records"]
+                  if r["status"] == "confirmed")
+
+    response = client.delete(f"/api/ddl/records/{target['id']}")
+
+    assert response.status_code == 200
+    assert all(r["id"] != target["id"] for r in response.json["records"])
+    assert all(r["id"] != target["id"] for r in _data_json(out)["records"])
+    assert all(target["task_name"] not in str(event.get("SUMMARY")) for event in _ics_events(out))
+    assert all(r["id"] != target["id"] for r in _calendar_payload(out)["records"])
+    assert target["id"] in _overrides(tmp_path)["deleted"]
+
+
+def test_only_uncertain_records_can_be_modified(tmp_path, monkeypatch):
+    client = _client(tmp_path, monkeypatch)
+    _seed_records(tmp_path)
+    confirmed = next(r for r in client.get("/api/ddl").json["records"]
+                     if r["status"] == "confirmed")
+
+    response = client.patch(f"/api/ddl/records/{confirmed['id']}", json={"task_name": "改名"})
+
+    assert response.status_code == 400
+    assert "待确认" in response.json["error"]
+
+
+def test_confirm_without_deadline_is_rejected(tmp_path, monkeypatch):
+    client = _client(tmp_path, monkeypatch)
+    export_outputs([ResolvedRecord(
+        task_name="待补时间", course=None, deadline_iso=None, status="uncertain",
+        source="QQ / 作业群 (student_chat)", sources=["QQ / 作业群 (student_chat)"],
+    )], tmp_path / "output")
+    target = _uncertain(client)
+
+    response = client.patch(f"/api/ddl/records/{target['id']}", json={"status": "confirmed"})
+
+    assert response.status_code == 400
+    assert "截止时间" in response.json["error"]
+
+
+def test_record_write_rejected_while_scan_running(tmp_path, monkeypatch):
+    client = _client(tmp_path, monkeypatch)
+    _seed_records(tmp_path)
+    target = _uncertain(client)
+    web._scan.update(running=True)
+
+    assert client.patch(f"/api/ddl/records/{target['id']}", json={"status": "confirmed"}).status_code == 409
+    assert client.delete(f"/api/ddl/records/{target['id']}").status_code == 409
+
+
+def test_overrides_survive_rescan(tmp_path):
+    deleted = ResolvedRecord(
+        task_name="删掉的作业", course=None, deadline_iso="2026-12-10T23:59:00+08:00",
+        status="confirmed", source="QQ / 群", sources=["QQ / 群"],
+    )
+    edited = ResolvedRecord(
+        task_name="待确认作业", course=None, deadline_iso="2026-12-11T23:59:00+08:00",
+        status="uncertain", source="QQ / 群", sources=["QQ / 群"],
+    )
+    deleted_id, edited_id = record_identity(deleted), record_identity(edited)
+    overrides = {
+        "version": 1,
+        "deleted": [deleted_id],
+        "edits": {edited_id: {"task_name": "已确认作业", "course": "COMP7503",
+                              "deadline": "2026-12-12T12:00:00+08:00", "status": "confirmed"}},
+    }
+
+    result = apply_overrides([deleted, edited], overrides)
+
+    assert [record.record_id for record in result] == [edited_id]
+    assert result[0].task_name == "已确认作业"
+    assert result[0].course == "COMP7503"
+    assert result[0].deadline_iso == "2026-12-12T12:00:00+08:00"
+    assert result[0].status == "confirmed"
+
+
+def test_page_has_record_management_section(tmp_path, monkeypatch):
+    client = _client(tmp_path, monkeypatch)
+    html = client.get("/ddl").get_data(as_text=True)
+
+    assert "日程管理" in html
+    assert 'id="records"' in html
+    assert 'id="records-refresh"' in html
+    assert "确认" in html

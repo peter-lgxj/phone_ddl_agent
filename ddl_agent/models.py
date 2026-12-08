@@ -180,6 +180,8 @@ class ResolvedRecord:
     # 截止时间是否由相对表述推断（与候选同义，供输出/审计直接读取）
     inferred: bool = False
     inference_basis: str = ""
+    # 记录在输出/人工维护中的稳定标识；由原始字段推导，编辑后保持不变
+    record_id: str = ""
 
 
 @dataclass

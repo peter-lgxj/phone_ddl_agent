@@ -48,7 +48,15 @@ _CHAT_COUNT_RE = re.compile(r"[（(]\s*\d+\s*[)）]\s*$")
 
 # App 冷启动/恢复时可能停在搜索页或上一次的会话页；这两类页面必须先退回
 # 消息列表，否则搜索入口和列表滚动都会在错误页面上空转。
-_SEARCH_PAGE_MARKERS = ("搜索综合结果", "AI搜索", "搜索指定内容")
+_SEARCH_PAGE_MARKERS = (
+    "搜索综合结果", "AI搜索", "搜索指定内容",
+    # Outlook 搜索页
+    "邮件、事件、人员、文件", "建议的搜索",
+)
+
+
+def _is_outlook_task(task: str) -> bool:
+    return "outlook" in (task or "").casefold()
 
 # 任务答案关键词：当前屏幕已经出现这些内容时，继续规则滚动没有收益。
 # 「作业通知群」这类群名不会被 _HOMEWORK_RE 命中（作业后面不是序号），
@@ -400,6 +408,9 @@ def find_exact_target_rows(xml_text: str, needle: str) -> list[dict]:
     if root is None:
         return []
     parents = {child: parent for parent in root.iter() for child in parent}
+    outlook = "com.microsoft.office.outlook" in (xml_text or "")
+    size = root_size(xml_text)
+    height = size[1] if size else 2374
     rows: list[dict] = []
     seen: set[str] = set()
     for node in root.iter("node"):
@@ -408,6 +419,20 @@ def find_exact_target_rows(xml_text: str, needle: str) -> list[dict]:
             continue
         clickable = _nearest_clickable(node, parents)
         if clickable is None:
+            # Outlook 邮件列表的点击区域常挂在 RecyclerView 上而不是文字节点
+            # 的祖先；逐字符匹配到发件人时允许直接点文字本身，否则首屏明明
+            # 有这封邮件也会被误判成“没有目标”去开搜索。
+            if not outlook:
+                continue
+            bounds = node.get("bounds") or ""
+            center = _center(bounds)
+            if not center or center[1] <= height * 0.12:
+                continue
+            if bounds in seen:
+                continue
+            seen.add(bounds)
+            rows.append({"text": text, "center": center, "bounds": bounds,
+                         "clickable": False})
             continue
         bounds = clickable.get("bounds") or ""
         center = _center(bounds)
@@ -470,7 +495,7 @@ class AmbiguousGroupName(RuntimeError):
 
 
 def find_exact_rows(xml_text: str, needle: str) -> list[dict]:
-    """只返回逐字符一致（忽略空白/标点、区分大小写）的可点击行。"""
+    """只返回逐字符一致（忽略空白/标点、区分大小写）的搜索结果行。"""
     root = parse_xml(xml_text)
     if root is None:
         return []
@@ -483,14 +508,16 @@ def find_exact_rows(xml_text: str, needle: str) -> list[dict]:
         if not text or _compact(text) != wanted:
             continue
         clickable = _nearest_clickable(node, parents)
-        if clickable is None:
-            continue
-        bounds = clickable.get("bounds") or ""
+        # QQ 搜索结果行的可点击区域不一定挂在文字节点的祖先上；
+        # 这里只用于搜索结果页，允许退回文字节点自身坐标。
+        bounds = (clickable.get("bounds") if clickable is not None
+                  else node.get("bounds")) or ""
         center = _center(bounds)
         if not center or bounds in seen:
             continue
         seen.add(bounds)
-        rows.append({"text": text, "center": center, "bounds": bounds, "clickable": True})
+        rows.append({"text": text, "center": center, "bounds": bounds,
+                     "clickable": clickable is not None})
     return rows
 
 
@@ -594,38 +621,86 @@ def find_search_input(xml_text: str) -> dict | None:
 
     判据（任一命中，不看坐标猜）：
     - class 含 EditText 且 resource-id/提示文本含 search/搜索；
-    - TextView 的 resource-id 含 search/kbs 且提示文本是「搜索/搜索指定内容」。
-    消息输入框（底部、resource-id 含 input、文案含发送）一律排除。
+    - TextView 的 resource-id 含 search/kbs 且提示文本是「搜索/搜索指定内容」；
+    - QQ 搜索页顶部可点击的搜索容器（content-desc「搜索」/文字「搜索指定内容」）。
+    只排除底部输入框和带发送语义的节点；顶部搜索框的 ``:id/input`` 不能误排除。
     """
     root = parse_xml(xml_text)
     if root is None:
         return None
     size = root_size(xml_text)
     height = size[1] if size else 2374
-    for node in root.iter("node"):
+    nodes = list(root.iter("node"))
+    page_text = " ".join(
+        _compact(node.get("text") or node.get("content-desc")) for node in nodes
+    )
+    on_search_page = any(
+        marker in page_text
+        for marker in ("搜索指定内容", "最近搜索", "搜索综合结果", "AI搜索",
+                       "邮件、事件、人员、文件", "建议的搜索")
+    )
+    fallback_box: dict | None = None
+    for node in nodes:
         text = _compact(node.get("text") or node.get("content-desc"))
         resource_id = (node.get("resource-id") or "").lower()
         node_class = node.get("class") or ""
         center = _center(node.get("bounds") or "")
         if not center or center[1] > height * 0.5:
             continue
-        if "发送" in text or resource_id.endswith(":id/input"):
+        if "发送" in text:
+            continue
+        # Outlook 的「建议的搜索 / People / Text」也是 resource-id 带 search，
+        # 但它是历史搜索项，不是输入框；点了会跑进 XIAOFAN 之类的联系人。
+        if ("suggestion" in resource_id
+                or "建议的搜索" in text
+                or ",people," in resource_id
+                or ",text," in resource_id):
             continue
         is_edit = "EditText" in node_class
+        in_top_area = center[1] < height * 0.4
+        qq_search_box = (
+            on_search_page
+            and in_top_area
+            and (
+                is_edit
+                or (
+                    node.get("clickable") == "true"
+                    and text in ("搜索", "搜索指定内容")
+                )
+            )
+        )
+        outlook_search_box = (
+            "com.microsoft.office.outlook" in (xml_text or "")
+            and on_search_page
+            and in_top_area
+            and "search" in resource_id
+            and "suggestion" not in resource_id
+            and is_edit
+        )
         looks_search = (
             (is_edit and bool(_SEARCH_HINT_RE.search(text + resource_id)))
             or (any(hint in resource_id for hint in _SEARCH_ID_HINTS)
                 and "搜索" in text)
+            or qq_search_box
+            or outlook_search_box
         )
         if not looks_search:
             continue
-        return {
+        item = {
             "text": text,
             "center": center,
             "bounds": node.get("bounds") or "",
             "resource_id": node.get("resource-id") or "",
+            "clickable": node.get("clickable") == "true",
         }
-    return None
+        if is_edit:
+            # 真正的输入框优先；Outlook 顶部搜索图标也可能带 search id。
+            return item
+        if (fallback_box is None
+                or (text in ("搜索", "搜索指定内容")
+                    and fallback_box["text"] not in ("搜索", "搜索指定内容"))):
+            fallback_box = item
+    return fallback_box
 
 
 def is_search_input(xml_text: str, resource_id: str = "") -> bool:
@@ -694,15 +769,45 @@ def _list_scroll_action(ctx: RuleContext, state: dict) -> dict | None:
 def _stale_page_action(ctx: RuleContext, targets: list[str]) -> dict | None:
     """处理「打开 App 后不是消息列表」的残留页面。
 
-    - 搜索页：退回消息列表，重新走搜索；
+    - 搜索页：有目标时直接接管搜索，缺输入就输入、已有结果就点结果；
+      没有目标才退回消息列表；
     - 其他会话页：退回消息列表；
     - 恰好是目标群：补记 entered_group 并等待一帧，下一步继续上滑读消息。
     """
     text = screen_text(ctx.xml)
     if any(marker in text for marker in _SEARCH_PAGE_MARKERS):
+        if targets:
+            # 模型/上一轮把搜索页打开了也是有效入口：不要退回列表重新滚动。
+            # 即使停在结果页，也先回到 entry 重新输入本轮目标，避免复用旧结果。
+            if find_search_input(ctx.xml) is None:
+                # 控件树读不到搜索框（QQ 常见）：别再等 search_wait，
+                # 让 OCR 搜索流程直接接管当前搜索页。
+                ctx.state["ocr_search_active"] = True
+            ctx.state["search_stage"] = "entry"
+            ctx.state["search_attempted"] = True
+            ctx.state["search_box_tapped"] = False
+            ctx.state["search_entry_waits"] = 0
+            return None
         ctx.state["search_stage"] = None
         return _action("back", "leave_search",
                        "规则快路：当前停在搜索页，先返回消息列表")
+    if (_is_outlook_task(ctx.task)
+            and all(marker in text for marker in ("全部", "邮件", "联系人", "文件", "事件"))):
+        # Outlook 搜索结果页的顶部 Tab；同样视为搜索页，第二次任务
+        # 直接复用输入框重新搜，不要退回列表。
+        if targets:
+            ctx.state["search_stage"] = "entry"
+            ctx.state["search_attempted"] = True
+            ctx.state["search_box_tapped"] = False
+            ctx.state["search_entry_waits"] = 0
+            return None
+        ctx.state["search_stage"] = None
+        return _action("back", "leave_search",
+                       "规则快路：当前停在 Outlook 搜索结果页，先返回邮件列表")
+    if _is_outlook_task(ctx.task) and sum(
+            marker in text for marker in ("回复", "转发", "答复", "收件人")) >= 2:
+        return _action("back", "leave_outlook_message",
+                       "规则快路：当前停在 Outlook 邮件页，先返回邮件列表")
     title = chat_title(ctx.xml)
     if not title:
         return None
@@ -724,6 +829,10 @@ def decide(ctx: RuleContext) -> dict | None:
     """按优先级判断本步能否走规则；返回动作或 None（交回 VLM）。"""
     state = ctx.state
     if state.get("disabled"):
+        return None
+    if state.get("ocr_search_active"):
+        # OCR 已接管当前 QQ 搜索页：规则快路不要抢着 search_wait/search_result，
+        # 否则会在旧结果页和输入框之间来回卡住。
         return None
     last_action = ctx.last_action or {}
 
@@ -751,12 +860,43 @@ def decide(ctx: RuleContext) -> dict | None:
         if stage == "entry":
             box = find_search_input(ctx.xml)
             if box is None:
+                if state.get("ocr_search_active"):
+                    # 控件树读不到 QQ 搜索框，等待无意义；交给 OCR 搜索流程。
+                    state["search_stage"] = None
+                    return None
+                if _is_outlook_task(ctx.task):
+                    # Outlook 搜索框常是 Compose/自绘控件，控件树里没有
+                    # EditText；不要再空等，直接交给 OCR 点顶部搜索框并输入。
+                    state["search_stage"] = None
+                    return None
+                # 搜索页刚打开时控件树可能还没稳定：先等两帧再放弃，
+                # 避免第一次没识别到搜索框就退回列表滚动。
+                waits = state.get("search_entry_waits", 0)
+                if waits < 2:
+                    state["search_entry_waits"] = waits + 1
+                    return _action(
+                        "wait", "search_wait",
+                        "规则快路：等待搜索框出现后再输入")
                 state["search_stage"] = None
                 state["search_failed"] = "no_input"
                 # 搜索入口没打开搜索框：仍在列表时交给下面的滚动兜底
                 if not ctx.list_fallback or find_search_entry(ctx.xml) is None:
                     return None
             else:
+                state["search_entry_waits"] = 0
+                if not state.get("search_box_tapped"):
+                    state["search_box_tapped"] = True
+                    # 先点搜索框再输入。可点击的搜索容器优先；若只识别到
+                    # kbs 这类不可点击的提示标签，则退回已自动聚焦的输入框。
+                    tap_box = box if box.get("clickable") else find_search_entry(ctx.xml)
+                    if tap_box is not None:
+                        x, y = tap_box["center"]
+                        return _action(
+                            "tap", "search_box_tap",
+                            "规则快路：点击搜索框",
+                            x=x, y=y, target=box["text"] or "搜索",
+                            resource_id=box["resource_id"],
+                        )
                 state["search_stage"] = "result"
                 query = target
                 if ctx.search_ascii_only:
@@ -769,6 +909,7 @@ def decide(ctx: RuleContext) -> dict | None:
                 return _action(
                     "type", "search_type", f"规则快路：搜索框输入「{query}」",
                     target=target, text=query, search_query=query, search_input=True,
+                    clear_first=True,
                     resource_id=box["resource_id"],
                 )
         else:
@@ -783,9 +924,27 @@ def decide(ctx: RuleContext) -> dict | None:
                     seen_bounds.add(row["bounds"])
                     rows.append(row)
             size = root_size(ctx.xml)
-            height = size[1] if size else 0
+            height = size[1] if size else 2374
+            # 搜索框里的关键词、页面标题栏也会与目标名逐字一致，先按纵向区域过滤：
+            # 只保留搜索框下方、且位于「搜索综合结果 / AI搜索」区之前的候选，
+            # 再取最靠上的一行（QQ 的「群聊」结果在综合结果区之前）。
+            cutoff = height
+            root = parse_xml(ctx.xml)
+            if root is not None:
+                for node in root.iter("node"):
+                    text = _compact(node.get("text") or node.get("content-desc"))
+                    if "搜索综合结果" not in text and text != "AI搜索":
+                        continue
+                    center = _center(node.get("bounds") or "")
+                    if center is not None:
+                        cutoff = min(cutoff, center[1])
+            rows = [
+                row for row in rows
+                if height * 0.12 <= row["center"][1] < cutoff
+            ]
+            rows.sort(key=lambda row: row["center"][1])
             state["search_stage"] = None
-            if len(rows) == 1 and not _in_title_bar(rows[0], height):
+            if rows:
                 row = rows[0]
                 x, y = row["center"]
                 label = row["text"]
@@ -805,6 +964,11 @@ def decide(ctx: RuleContext) -> dict | None:
                 if labels:
                     raise AmbiguousGroupName(targets[0], labels)
             state["search_failed"] = "ambiguous" if rows else "no_result"
+            if _is_outlook_task(ctx.task) and not state.get("search_backs"):
+                # Outlook 结果里的发件人常被拆成多个节点，控件树找不到
+                # 逐字符行时不要立刻按返回（会一路退到桌面），交给 OCR 兜底。
+                state["search_stage"] = None
+                return None
             if state.get("search_backs", 0) < 1:
                 # 搜索页没有可用结果：退回列表后改走滚动兜底，不在这里点任何行
                 state["search_backs"] = state.get("search_backs", 0) + 1
@@ -818,7 +982,7 @@ def decide(ctx: RuleContext) -> dict | None:
     #     已经进群（state）、或页面已有输入框（说明已在会话/详情页）时一律不点：
     #     会话页标题栏文字与群名完全相同且可点击，点它等于原地空转一步。
     if (targets and not state.get("entered_group")
-            and find_input(ctx.xml) is None):
+            and (find_input(ctx.xml) is None or _is_outlook_task(ctx.task))):
         rows: list[tuple[str, dict]] = []
         seen_bounds: set[str] = set()
         for target in targets:
@@ -829,6 +993,29 @@ def decide(ctx: RuleContext) -> dict | None:
                 rows.append((target, row))
         size = root_size(ctx.xml)
         height = size[1] if size else 0
+        page_text = screen_text(ctx.xml)
+        if (_is_outlook_task(ctx.task) and not rows
+                and not state.get("outlook_home_wait")
+                and any(marker in page_text
+                        for marker in ("收件箱", "新邮件", "筛选器"))):
+            # Outlook 冷启动时列表可能还没渲染完；先等一帧再决定搜索，
+            # 避免首屏明明有邮件却直接打开搜索框。
+            state["outlook_home_wait"] = 1
+            return _action(
+                "wait", "outlook_wait",
+                "规则快路：等待 Outlook 邮件列表加载后再判断")
+        if (_is_outlook_task(ctx.task) and not rows
+                and not state.get("outlook_home_ocr")
+                and any(marker in page_text
+                        for marker in ("收件箱", "新邮件", "筛选器"))):
+            # 控件树里 Outlook 邮件列表经常没有可读文字；先把当前首屏
+            # 交给 OCR 扫一遍，避免首屏明明有邮件却直接去打开搜索。
+            state["outlook_home_ocr"] = 1
+            return None
+        if len(rows) > 1 and _is_outlook_task(ctx.task):
+            # 同一发件人常有多封邮件；首屏取最上面一封即可，不算歧义。
+            rows.sort(key=lambda item: item[1]["center"][1])
+            rows = rows[:1]
         if len(rows) == 1 and not ctx.search_force and not _in_title_bar(rows[0][1], height):
             target, row = rows[0]
             x, y = row["center"]
@@ -855,6 +1042,8 @@ def decide(ctx: RuleContext) -> dict | None:
             if entry is not None:
                 state["search_attempted"] = True
                 state["search_stage"] = "entry"
+                state["search_box_tapped"] = False
+                state["search_entry_waits"] = 0
                 x, y = entry["center"]
                 return _tap_action(
                     ctx, "search_entry", "规则快路：首屏没有目标群，打开搜索",

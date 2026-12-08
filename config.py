@@ -125,10 +125,10 @@ READ_ONLY_MODE = os.getenv("READ_ONLY_MODE", "1").strip().lower() not in (
 )
 
 # 屏幕驱动：
-#   auto        —— 先试 uiautomator2；Android 17 等 RPC 不兼容时自动回退 adb_dump
+#   adb_dump    —— 默认：直接使用系统 uiautomator dump + screencap，启动时不尝试 u2
+#   auto        —— 显式启用时才先试 uiautomator2；不兼容时回退 adb_dump
 #   uiautomator2 —— 强制 u2，不兼容时给出明确报错
-#   adb_dump    —— 强制用系统 uiautomator dump + screencap（Android 17 回退）
-SCREEN_DRIVER = os.getenv("SCREEN_DRIVER", "auto")
+SCREEN_DRIVER = os.getenv("SCREEN_DRIVER", "adb_dump")
 
 LLM_TEMPERATURE = 0.0       # 决策/观察调用温度，固定后重复实验才可比
 

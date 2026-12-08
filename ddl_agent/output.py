@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .models import ResolvedRecord
+from .records import record_identity
 from .settings import TZ
 
 _APP = "ddl-agent"
@@ -26,6 +27,7 @@ def _payload(records: list[ResolvedRecord], generated_at: datetime | None = None
         },
         "records": [
             {
+                "id": record.record_id or record_identity(record),
                 "task_name": record.task_name,
                 "course": record.course,
                 "deadline": record.deadline_iso,

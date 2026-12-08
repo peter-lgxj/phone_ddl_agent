@@ -47,8 +47,8 @@ def _compatibility_message(version: str, sdk: str, error: Exception) -> str:
             "首次读取设备信息失败：ApplicationSharedMemory not initialized。"
             "这是 uiautomator2 服务端与 Android 17 的已知兼容问题"
             f"（{ANDROID17_ISSUE_URL}），截至最新版 3.7.1 仍未修复。\n"
-            "请改用 ADB 回退驱动：SCREEN_DRIVER=adb_dump python run.py；"
-            "或保持 SCREEN_DRIVER=auto（默认）让程序自动回退。"
+            "默认驱动已是 SCREEN_DRIVER=adb_dump；如显式使用 uiautomator2 失败，"
+            "请改回 adb_dump，或设 SCREEN_DRIVER=auto 让程序自动回退。"
         )
     upgrade = ""
     if _parse_version(version) < MIN_UIAUTOMATOR2_VERSION:

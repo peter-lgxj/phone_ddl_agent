@@ -169,6 +169,7 @@ class AdbDumpController:
         self.dump_reuse_count = 0  # 按帧指纹命中缓存、未重复 dump 的次数
         self.tree_unsupported = False  # 当前 App 已知不暴露控件树（微信）
         self._tree_skip_logged = False
+        self._tree_cooldown_until = 0.0  # dump 失败后的冷却截止时间
         if probe:
             self._probe()
 
@@ -365,6 +366,12 @@ class AdbDumpController:
             raise TreeUnavailable(
                 "微信（com.tencent.mm）不暴露控件树，已跳过 dump，改用截图/OCR"
             )
+        if time.monotonic() < self._tree_cooldown_until:
+            # QQ 的 uiautomator dump 偶尔会卡住十几秒；失败后短时间内直接走
+            # 截图/OCR，避免每一步都重复付超时代价。
+            raise TreeUnavailable(
+                "控件树上次读取失败/超时，冷却期内改用截图/OCR"
+            )
         # 用系统 uiautomator dump 读取控件树；同一帧指纹或短 TTL 内复用，动作后清空。
         now = time.monotonic()
         if use_cache and self._last_dump:
@@ -383,7 +390,11 @@ class AdbDumpController:
         diagnosis = ""
         last_rc = 0
         for attempt in (1, 2):
-            result = self._run("shell", "uiautomator", "dump", remote, timeout=30)
+            try:
+                result = self._run("shell", "uiautomator", "dump", remote, timeout=10)
+            except Exception:
+                self._tree_cooldown_until = time.monotonic() + 30
+                raise
             last_rc = result.returncode
             if result.returncode == 0:
                 break
@@ -406,6 +417,7 @@ class AdbDumpController:
                 time.sleep(0.3)
         else:
             detail = last_error or diagnosis or "无错误输出"
+            self._tree_cooldown_until = time.monotonic() + 30
             raise RuntimeError(
                 "adb_dump 无法读取控件树：`uiautomator dump` 连续两次失败"
                 f"（rc={last_rc}，{detail}）。"
@@ -420,6 +432,7 @@ class AdbDumpController:
                 data = self._run("shell", "cat", remote, timeout=30).stdout or b""
             xml_text = data.decode("utf-8", "replace")
             if "<hierarchy" not in xml_text and "<node" not in xml_text:
+                self._tree_cooldown_until = time.monotonic() + 30
                 raise RuntimeError(
                     "adb_dump 无法读取控件树：`uiautomator dump` 没有返回 XML。"
                     "请确认系统自带的 uiautomator 可用（`adb shell uiautomator dump`）。"
@@ -578,6 +591,16 @@ class AdbDumpController:
                 "不要重复相同输入，改用列表滚动定位"
             )
         print(f"输入文字：{text}（ADBKeyboard 广播）")
+
+    def clear_text(self) -> None:
+        """清空当前聚焦输入框，供复用搜索页时重新输入新关键词。"""
+        self._ensure_adb_keyboard()
+        result = self._run(
+            "shell", "am", "broadcast", "-a", "ADB_CLEAR_TEXT", timeout=10
+        )
+        if getattr(result, "returncode", 0) != 0:
+            raise RuntimeError("ADBKeyboard 清空输入框失败")
+        time.sleep(0.3)
 
     def type_text(self, text: str, allow_search: bool = False):
         # 允许搜索框输入：不经过 _ensure_writable，但调用方必须证明是搜索框

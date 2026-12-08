@@ -294,16 +294,26 @@ READ_ONLY_BLOCKED_ACTIONS = {"send", "press_enter", "type"}
 
 # 这些规则步骤只改变导航位置，观察用一次控件树 dump 即可，不必截图+settle
 _LIGHT_RULE_OBSERVE = {
-    "open_group", "search_entry", "search_type", "ocr_search_type", "search_result",
-    "tap_input", "back_after_miss", "list_scroll", "ocr_list",
+    "open_group", "search_entry", "search_box_tap", "search_type", "search_wait",
+    "ocr_search_type", "ocr_search_focus", "search_result", "tap_input",
+    "back_after_miss", "list_scroll", "ocr_list",
+    "ocr_qq_search_focus", "ocr_qq_search_type", "ocr_qq_search_open",
+    "ocr_qq_search_suggestion",
+    "ocr_outlook_search_focus", "ocr_outlook_search_type",
+    "ocr_outlook_search_commit", "ocr_outlook_search_open",
 }
 
 _QQ_TASK_RE = re.compile(r"(?:^|[^a-z])qq(?:[^a-z]|$)", re.IGNORECASE)
+_OUTLOOK_TASK_RE = re.compile(r"outlook", re.IGNORECASE)
 
 
 def _is_qq_task(task: str) -> bool:
     """QQ 群定位：控件树规则优先（open_group/搜索/list_scroll），无结论时才用 OCR 兜底。"""
     return bool(_QQ_TASK_RE.search(task or ""))
+
+
+def _is_outlook_task(task: str) -> bool:
+    return bool(_OUTLOOK_TASK_RE.search(task or ""))
 
 
 def _compact_ocr(text: str) -> str:
@@ -325,8 +335,18 @@ _WINDOW_TOP_MARKERS = (
 
 # 聊天页底部输入栏/工具栏的稳定文字；用于判断“现在不是列表，不能继续下滑”
 _CHAT_PAGE_MARKERS = ("发送", "按住说话", "表情", "相册", "拍摄", "语音输入")
+# 微信聊天页底部输入栏的稳定文字（OCR 常见写法）
+_WECHAT_CHAT_PAGE_MARKERS = ("可按住转文字", "按住说话")
+# 聊天阅读“翻更早消息”的滑动范围：30%→72% 屏高，保持原来约一屏的位移。
+_CHAT_READ_SCROLL_START_RATIO = 0.30
+_CHAT_READ_SCROLL_END_RATIO = 0.72
+# 放慢手势，避免快速滑动变成 fling；位移仍保持约一屏。
+_CHAT_READ_SCROLL_DURATION = 1.0
 # QQ 列表页的稳定文字：群列表分组标题或底部 Tab
-_LIST_PAGE_MARKERS = ("我创建的群聊", "我管理的群聊", "我加入的群聊", "我的群聊", "消息", "联系人", "动态")
+_LIST_PAGE_MARKERS = (
+    "我创建的群聊", "我管理的群聊", "我加入的群聊", "我的群聊", "消息", "联系人", "动态",
+    "收件箱", "新邮件", "筛选器", "通知中心",
+)
 
 
 def _is_chat_page(entries: list[tuple[str, dict]]) -> bool:
@@ -347,6 +367,17 @@ def _is_chat_page(entries: list[tuple[str, dict]]) -> bool:
 # 微信（无控件树）聊天列表顶部只有「微信」标题和搜索栏；会话页顶部是会话名。
 # 列表行的预览文本里也可能出现「表情/相册」，不能据此判定会话页。
 _WECHAT_HOME_TITLES = {"微信", "搜索"}
+# 微信搜索页的新旧两版文案：旧版正文有「搜索指定内容/最近搜索」、顶部有「取消」；
+# 新版顶部是「搜索本地或网络结果」，正文有「最近在搜/大家在搜」。
+# 搜索页顶部这行文字不能当成会话标题，否则会被误判成会话页并按返回退出搜索。
+_WECHAT_SEARCH_MARKERS = (
+    "搜索指定内容", "最近搜索", "最近在搜", "大家在搜", "搜索本地或网络结果",
+    "最常使用",
+)
+# QQ 搜索页：入口页有“搜索指定内容/最近搜索”，结果页有“最常使用/搜索综合结果/AI搜索”。
+_QQ_SEARCH_MARKERS = (
+    "搜索指定内容", "最近搜索", "最常使用", "搜索综合结果", "AI搜索",
+)
 _STATUS_TEXT_RE = re.compile(r"^[\d:.\s%]+$")
 
 
@@ -363,6 +394,12 @@ def _wechat_chat_page(entries: list[tuple[str, dict]], height: int) -> bool:
         if not text or len(text) < 2 or _STATUS_TEXT_RE.match(text):
             continue
         if text in _WECHAT_HOME_TITLES:
+            continue
+        # 聊天列表顶部的“已登录Windows电脑”等横幅不是会话标题。
+        if "已登录" in text or "windows" in text.lower():
+            continue
+        # 搜索页顶部的提示文案不是会话标题；把它当标题会误判成会话页并退回列表。
+        if any(marker in text for marker in _WECHAT_SEARCH_MARKERS):
             continue
         return True
     return False
@@ -509,7 +546,7 @@ class ScreenAgent:
         self.launcher = AppLauncher(self.phone)
         if self.driver_kind != "uiautomator2":
             print(
-                "  ⚠️  当前使用 adb_dump 回退驱动：截图/控件树/点击可用，"
+                "  ⚠️  当前使用 adb_dump 驱动（默认）：截图/控件树/点击可用，"
                 "但本次不是完整 uiautomator2 链路"
             )
         # 把 HTTP TLS 握手与设备通道启动挪到任务开始前，不占用第一步
@@ -1593,7 +1630,9 @@ class ScreenAgent:
             allowed_search = (
                 t == "type"
                 and action.get("search_input") is True
-                and rule_name in ("search_type", "ocr_search_type")
+                and rule_name in (
+                    "search_type", "ocr_search_type", "ocr_qq_search_type",
+                    "ocr_outlook_search_type")
             )
             if t == "type" and not allowed_search:
                 # 模型自己选的搜索输入：按当前控件树判断，不看坐标
@@ -1665,6 +1704,13 @@ class ScreenAgent:
                     f"同一文本连续 {failures[text_key]} 次输入无效，已中止任务：{reason}"
                 )
             try:
+                if action.get("clear_first"):
+                    clear = getattr(self.phone, "clear_text", None)
+                    if callable(clear):
+                        try:
+                            clear()
+                        except Exception as exc:
+                            print(f"  ⚠️  清空搜索框失败，继续输入：{exc}")
                 self.phone.type_text(
                     text,
                     allow_search=search_type_allowed or bool(action.get("search_input")),
@@ -1722,7 +1768,11 @@ class ScreenAgent:
             y  = self._parse_coord(start_y)
             x2 = self._parse_coord(action["x2"])
             y2 = self._parse_coord(action["y2"])
-            self.phone.swipe(x, y, x2, y2)
+            duration = action.get("duration")
+            if duration is None:
+                self.phone.swipe(x, y, x2, y2)
+            else:
+                self.phone.swipe(x, y, x2, y2, duration=float(duration))
 
         return False
 
@@ -1798,8 +1848,13 @@ class ScreenAgent:
             return parsed
         return None
 
-    def _window_floor_reached(self, memory: TaskMemory, days: int) -> bool:
-        """历史里是否已出现早于窗口下界的消息，或已明确到聊天顶部。"""
+    def _window_floor_reached(self, memory: TaskMemory, days: int,
+                              *, include_stall: bool = True) -> bool:
+        """历史里是否已出现早于窗口下界的消息，或已明确到聊天顶部。
+
+        ``include_stall=False`` 只认“日期早于窗口下界/明确到顶”这类显式证据，
+        不把连续两次滑动无变化本身当作窗口完成依据。
+        """
         now = datetime.now()
         cutoff = (now - timedelta(days=days)).date()
         for step in memory.steps:
@@ -1814,34 +1869,196 @@ class ScreenAgent:
                 parsed = self._parse_observed_date(token, now, roll_future=False)
                 if parsed and parsed <= now.date() and parsed < cutoff:
                     return True
-        recent = memory.steps[-2:]
-        if len(recent) == 2 and all(str(step.get("action_type")) == "swipe" for step in recent):
-            # 观察正文含状态栏时钟/电量等易变文字，不能直接整段相等；
-            # 用结构化消息（time + body）判定“两次上滑后消息完全没变”。
-            first_sig = self._messages_signature(recent[0].get("observation_messages"))
-            second_sig = self._messages_signature(recent[1].get("observation_messages"))
-            if first_sig and first_sig == second_sig:
-                return True
-            first = str(recent[0].get("observation") or "")
-            second = str(recent[1].get("observation") or "")
-            if first and first == second:
-                return True
-        return False
+        if not include_stall:
+            return False
+        return self._recent_scroll_stalled(memory)
 
     @staticmethod
     def _messages_signature(messages) -> tuple:
-        """消息结构化签名：用于判断两次上滑之间界面是否真的没变。"""
+        """消息结构化签名：用于判断两次上滑之间界面是否真的没变。
+
+        OCR 经常在同样的文字里多/少空格（例如 ``COMP7505的Assignment`` 与
+        ``COMP7505 的 Assignment``），所以签名前统一去掉空白字符。
+        """
         items = []
         for message in messages or []:
             if not isinstance(message, dict):
                 continue
             items.append(
                 (
-                    str(message.get("time") or "").strip(),
-                    str(message.get("body") or "").strip(),
+                    re.sub(r"\s+", "", str(message.get("time") or "")),
+                    re.sub(r"\s+", "", str(message.get("body") or "")),
                 )
             )
         return tuple(items)
+
+    @staticmethod
+    def _swipe_towards_older(step: dict) -> bool:
+        """该步 swipe 是否是“向更早消息翻”（手指下移，y2 > y）。"""
+        action = step.get("action") or {}
+        try:
+            return float(action.get("y2")) > float(action.get("y"))
+        except (TypeError, ValueError):
+            return False
+
+    @staticmethod
+    def _chat_page_evidence(memory: TaskMemory) -> bool:
+        """冷启动已停在聊天页时，用底部输入栏文字证明这是聊天页而非列表。"""
+        if not memory.steps:
+            return False
+        text = str(memory.steps[-1].get("observation") or "")
+        markers = _CHAT_PAGE_MARKERS + _WECHAT_CHAT_PAGE_MARKERS
+        return any(marker in text for marker in markers)
+
+    def _same_content_area(self, steps) -> bool:
+        """连续帧的聊天内容区是否完全一致（排除状态栏时钟/电量）。
+
+        用于 OCR 把同一条消息拆段/重复、导致消息签名不稳定时兜底。
+        """
+        run_dir = getattr(self, "run_dir", None)
+        if not run_dir:
+            return False
+        hashes = []
+        for step in steps:
+            number = step.get("step")
+            if not isinstance(number, int):
+                return False
+            path = Path(run_dir) / f"step_{number:03d}_current.png"
+            if not path.exists():
+                return False
+            try:
+                from PIL import Image
+                with Image.open(path) as image:
+                    width, height = image.size
+                    content = image.convert("RGB").crop(
+                        (0, int(height * 0.05), width, int(height * 0.92))
+                    )
+                    hashes.append(hashlib.md5(content.tobytes()).hexdigest())
+            except Exception:
+                return False
+        return len(hashes) == len(steps) and len(set(hashes)) == 1
+
+    def _frames_stalled(self, frames: list[dict]) -> bool:
+        """这些连续帧是否都是向更早方向的上滑且内容一致。"""
+        if len(frames) < 2:
+            return False
+        for step in frames:
+            if str(step.get("action_type")) not in ("swipe", "scroll"):
+                return False
+            if not self._swipe_towards_older(step):
+                return False
+        signatures = [
+            self._messages_signature(step.get("observation_messages"))
+            for step in frames
+        ]
+        if all(signatures) and len(set(signatures)) == 1:
+            return True
+        observations = [str(step.get("observation") or "") for step in frames]
+        if all(observations) and len(set(observations)) == 1:
+            return True
+        return self._same_content_area(frames)
+
+    def _recent_scroll_stalled(self, memory: TaskMemory) -> bool:
+        """连续两次向更早方向滑动都没有翻出新内容 = 已到聊天顶部。"""
+        return self._frames_stalled(memory.steps[-2:])
+
+    def _guard_stalled_reading(self, action: dict, memory: TaskMemory) -> dict:
+        """连续两次上滑没有新内容就直接收工，不再空滑。
+
+        两帧一致即视为到顶；消息签名按 OCR 去空白，
+        签名仍不稳定时用内容区哈希兜底。
+        """
+        if not isinstance(action, dict):
+            return action
+        if effective_action_type(action) not in ("swipe", "scroll"):
+            return action
+        days = self._lookback_days(memory.task)
+        if not days or not memory.steps:
+            return action
+        if (memory.steps[-1].get("in_target_group") is False
+                and not self._chat_page_evidence(memory)):
+            return action
+        frames = memory.steps[-2:]
+        used_current = False
+        if (getattr(self, "_last_observation_scope", "") == "pre_action"
+                and not getattr(self, "_current_step_rule_hit", False)):
+            # 合并模式下当前 observation 是本步动作前的画面；把它和上一帧
+            # 一起比较，上一次滑动没有翻动就能在本步直接收工，不用再滑一次。
+            frames = list(memory.steps[-1:]) + [{
+                "action_type": effective_action_type(action),
+                "action": action,
+                "observation": getattr(self, "_last_merged_observation", "") or "",
+                "observation_messages": getattr(
+                    self, "_last_observation_messages", None),
+            }]
+            used_current = True
+        if not self._frames_stalled(frames):
+            # 当前帧还没归档，内容区哈希兜底只能看已入库的两帧。
+            if not (used_current and self._recent_scroll_stalled(memory)):
+                return action
+        print("│  ✅  连续两帧内容一致，已到聊天顶部，直接结束阅读")
+        return {
+            "action_type": "finish",
+            "task_done": True,
+            "summary": "连续两帧内容一致，已到聊天顶部，结束阅读。",
+            "description": "连续两帧内容一致，停止空滑",
+            "stalled_guard": True,
+        }
+
+    def _guard_chat_scroll_step(self, action: dict, memory: TaskMemory) -> dict:
+        """微信/QQ/Outlook 聊天阅读：保持约一屏位移，只把速度放慢成慢拖。
+
+        只处理目标会话内、带时间窗的阅读任务、且方向是“翻更早消息”的
+        swipe；列表滚动、向下回最新都不改。规则快路的 ``scroll`` 也归一到
+        同一方向/距离/1.0s，避免 QQ/Outlook 走规则时又变回快速大滑动。
+        """
+        if not isinstance(action, dict):
+            return action
+        if effective_action_type(action) != "swipe":
+            return action
+        wechat_chat = bool(getattr(self, "tree_unsupported", False))
+        rule_name = str((action.get("rule") or {}).get("name") or "")
+        qq_chat = _is_qq_task(memory.task) and (
+            bool(getattr(self, "_in_target_group", False))
+            or rule_name == "scroll")
+        outlook_chat = _is_outlook_task(memory.task) and (
+            bool(getattr(self, "_in_target_group", False))
+            or rule_name == "scroll")
+        if not wechat_chat and not qq_chat and not outlook_chat:
+            return action
+        if not self._lookback_days(memory.task):
+            return action
+        try:
+            raw_y = float(action.get("y"))
+            raw_y2 = float(action.get("y2"))
+        except (TypeError, ValueError):
+            return action
+        if raw_y2 <= raw_y and rule_name != "scroll":
+            return action
+        meta = getattr(self, "_last_image_meta", None) or {}
+        width, height = meta.get("orig_size") or (1080, 2374)
+        width, height = int(width), int(height)
+        if width <= 0 or height <= 0:
+            return action
+        start_y = int(height * _CHAT_READ_SCROLL_START_RATIO)
+        end_y = int(height * _CHAT_READ_SCROLL_END_RATIO)
+        if end_y <= start_y:
+            return action
+        rewritten = dict(action)
+        rewritten.update({
+            "x": width // 2,
+            "x2": width // 2,
+            "y": start_y,
+            "y2": end_y,
+            "duration": _CHAT_READ_SCROLL_DURATION,
+            "chat_scroll_step": True,
+        })
+        print(
+            f"│  ↕️  聊天阅读慢拖：{raw_y:.0f}→{raw_y2:.0f} 调整为 "
+            f"{start_y}→{end_y}（{end_y - start_y}px，约 "
+            f"{(end_y - start_y) / height:.0%} 屏高，{_CHAT_READ_SCROLL_DURATION}s）"
+        )
+        return rewritten
 
     def _window_pending(self, memory: TaskMemory) -> bool:
         days = self._lookback_days(memory.task)
@@ -1950,9 +2167,14 @@ class ScreenAgent:
         x, y = element.get("center") or (0, 0)
         state = self._ocr_nav_state
         state["entered"] = target
+        state["qq_search_pending"] = None
+        state["qq_search_open_waited"] = False
+        state["outlook_search_backs"] = 0
+        state["outlook_search_pending"] = None
         rule_state = getattr(self, "_rule_state", None) or {}
         rule_state.update({
             "entered_group": target,
+            "ocr_search_active": False,
             "scrolls": 0,
             "last_scroll_text": "",
             "stagnant": 0,
@@ -1970,7 +2192,8 @@ class ScreenAgent:
         }
 
     def _wechat_search_step(self, state: dict, targets: list[str],
-                            entries: list[tuple[str, dict]], height: int) -> dict | None:
+                            entries: list[tuple[str, dict]], width: int,
+                            height: int, image: str) -> dict | None:
         """微信搜索页：先认结果行，未输入就输入目标，多次无结果则回列表。
 
         搜索框里的关键词本身也落在顶部（y < 18%H），结果行匹配必须排除它，
@@ -1983,12 +2206,36 @@ class ScreenAgent:
                 continue
             candidates = [
                 element for text, element in entries
-                if text == key and _is_list_text(text)
+                if text.startswith(key) and _unread_suffix_ok(text[len(key):])
+                and _is_list_text(text)
                 and (element.get("center") or (0, 0))[1] > height * 0.18
             ]
             if candidates:
                 return self._ocr_tap_entry(target, candidates[0])
         if not state.get("search_typed"):
+            if state.get("search_reused") and not state.get("search_focused"):
+                # 复用上一个任务留下的搜索结果页时，输入框通常已失焦；
+                # 先点一下顶部搜索框再输入，避免 ADBKeyboard 广播落空。
+                box = self._yolo_search_entry(image)
+                if box and (box.get("center") or (0, 0))[1] < height * 0.18:
+                    state["search_focused"] = True
+                    x, y = box.get("center") or (0, 0)
+                    return {
+                        "action_type": "tap",
+                        "x": int(x), "y": int(y),
+                        "rule": {"name": "ocr_search_focus"},
+                        "description": "OCR 搜索：点击微信当前搜索框",
+                        "localization_source": "ocr",
+                    }
+                state["search_focused"] = True
+                return {
+                    "action_type": "tap",
+                    "x": int(width * 0.5),
+                    "y": int(height * 0.08),
+                    "rule": {"name": "ocr_search_focus"},
+                    "description": "OCR 搜索：点击微信顶部搜索框",
+                    "localization_source": "ocr",
+                }
             state["search_typed"] = True
             state["search_result_waits"] = 0
             target = targets[0]
@@ -1997,8 +2244,9 @@ class ScreenAgent:
                 "text": target,
                 "target": target,
                 "search_input": True,
+                "clear_first": True,
                 "rule": {"name": "ocr_search_type"},
-                "description": f"OCR 搜索：在微信搜索框输入「{target}」",
+                "description": f"OCR 搜索：清空旧关键词并在微信搜索框输入「{target}」",
                 "localization_source": "ocr",
             }
         if state.get("search_result_waits", 0) < 2:
@@ -2020,6 +2268,271 @@ class ScreenAgent:
             "action_type": "back",
             "description": "OCR 搜索：精确匹配无结果，返回聊天列表改用滚动兜底",
             "ocr_search_back": state["search_backs"],
+        }
+
+    @staticmethod
+    def _qq_group_row(entries: list[tuple[str, dict]], idx: int,
+                      text: str, key: str) -> bool:
+        """判断匹配行是不是真正的群聊行（而不是「搜索综合结果」里的链接）。
+
+        QQ 搜索页会多次出现同一个群名：最上面「最常使用」里是带人数
+        ``(4人)`` 的真实群聊行，下面「搜索综合结果」里只是蓝色搜索链接。
+        点后者只会展开结果页，不会进群。
+        """
+        rest = text[len(key):]
+        if re.fullmatch(r"[（(]\d+人[）)]", rest):
+            return True
+        if idx + 1 < len(entries):
+            nxt = _compact_ocr(entries[idx + 1][0])
+            if re.fullmatch(r"[（(]\d+人[）)]", nxt):
+                return True
+            if nxt in {"群聊", "-群聊"} or nxt.endswith("-群聊"):
+                return True
+        return False
+
+    def _qq_search_step(self, state: dict, targets: list[str],
+                        entries: list[tuple[str, dict]], width: int, height: int,
+                        image: str) -> dict | None:
+        """QQ 停在搜索页时，直接用当前搜索框输入本轮目标。
+
+        定时任务连续跑多个 QQ 群时，第二次打开 QQ 往往还停在上一个群的
+        搜索页/会话页；这里不再退回主页重开搜索，而是复用当前搜索框：
+        点一下输入框、清空旧关键词、输入新群名，再点精确匹配的结果。
+        """
+        rule_state = getattr(self, "_rule_state", None)
+        if isinstance(rule_state, dict):
+            # 控件树读不到 QQ 搜索框时，让规则快路别再等 search_wait，
+            # 直接交给这里的 OCR 搜索流程。
+            rule_state["ocr_search_active"] = True
+        if state.get("qq_search_pending") and not state.get("qq_search_open_waited"):
+            # 刚点过结果行但页面还没变成群聊：先等一帧，别连续点同一行。
+            state["qq_search_open_waited"] = True
+            return {
+                "action_type": "wait",
+                "description": "OCR 搜索：等待 QQ 打开群聊",
+            }
+        for target in targets:
+            key = _compact_ocr(target)
+            if not key:
+                continue
+            matches = []
+            for idx, (text, element) in enumerate(entries):
+                if not text.startswith(key):
+                    continue
+                rest = text[len(key):]
+                if not (_unread_suffix_ok(rest)
+                        or re.fullmatch(r"[（(]\d+人[）)]", rest)):
+                    continue
+                if (element.get("center") or (0, 0))[1] <= height * 0.12:
+                    # 只排除顶部搜索框里的关键词；QQ「最常使用」第一行
+                    # 群聊大约在 17% 屏高，用 18% 会把真正要点的群漏掉。
+                    continue
+                matches.append((idx, element))
+            if not matches:
+                continue
+            group_rows = [
+                (idx, element) for idx, element in matches
+                if self._qq_group_row(entries, idx, entries[idx][0], key)
+            ]
+            if group_rows:
+                # 优先点最上面真正的群聊行（通常带「(4人)」或「- 群聊」），
+                # 不要点下面「搜索综合结果」里同名的蓝色搜索链接。
+                element = group_rows[0][1]
+                x, yy = element.get("center") or (0, 0)
+                state["qq_search_typed"] = True
+                state["qq_search_focused"] = True
+                state["qq_search_waits"] = 0
+                state["qq_search_pending"] = target
+                state["qq_search_open_waited"] = False
+                # 先点结果行，但暂不标记“已进群”：下一帧确认标题确实是目标
+                # 群聊后再记账，避免把结果页/搜索页当成群聊继续滚动。
+                return {
+                    "action_type": "tap",
+                    "x": int(x), "y": int(yy),
+                    "target": target,
+                    "rule": {"name": "ocr_qq_search_open"},
+                    "description": f"OCR 搜索：打开群聊「{target}」",
+                    "localization_source": "ocr",
+                }
+            # 只有「搜索综合结果」里的同名链接：点它展开结果页，
+            # 不标记已进群，下一步再点真正的群聊行。
+            state["qq_search_typed"] = True
+            state["qq_search_focused"] = True
+            state["qq_search_waits"] = 0
+            state["qq_search_pending"] = target
+            state["qq_search_open_waited"] = True
+            element = matches[0][1]
+            x, yy = element.get("center") or (0, 0)
+            return {
+                "action_type": "tap",
+                "x": int(x), "y": int(yy),
+                "rule": {"name": "ocr_qq_search_suggestion"},
+                "description": f"OCR 搜索：展开「{target}」的搜索结果",
+                "localization_source": "ocr",
+            }
+        if not state.get("qq_search_typed"):
+            if not state.get("qq_search_focused"):
+                # 确认已经在 QQ 搜索页，搜索框位置固定；不再跑 YOLO，
+                # 省掉每次搜索都加载/推理 input_box 模型的两三秒。
+                state["qq_search_focused"] = True
+                return {
+                    "action_type": "tap",
+                    "x": int(width * 0.5),
+                    "y": int(height * 0.09),
+                    "rule": {"name": "ocr_qq_search_focus"},
+                    "description": "OCR 搜索：点击顶部 QQ 搜索框",
+                    "localization_source": "ocr",
+                }
+            state["qq_search_focused"] = True
+            state["qq_search_typed"] = True
+            state["qq_search_waits"] = 0
+            target = targets[0]
+            return {
+                "action_type": "type",
+                "text": target,
+                "target": target,
+                "search_input": True,
+                "clear_first": True,
+                "rule": {"name": "ocr_qq_search_type"},
+                "description": f"OCR 搜索：清空旧关键词并输入「{target}」",
+                "localization_source": "ocr",
+            }
+        if state.get("qq_search_waits", 0) < 2:
+            state["qq_search_waits"] = state.get("qq_search_waits", 0) + 1
+            return {
+                "action_type": "wait",
+                "description": "OCR 搜索：等待 QQ 返回搜索结果",
+                "ocr_qq_search_wait": state["qq_search_waits"],
+            }
+        if state.get("qq_search_backs", 0) >= 2:
+            state["exhausted"] = True
+            print("  ⚠️  QQ 搜索页连续无结果，停止自动搜索")
+            return None
+        state["qq_search_backs"] = state.get("qq_search_backs", 0) + 1
+        state["qq_search_typed"] = False
+        state["qq_search_focused"] = False
+        state["qq_search_waits"] = 0
+        return {
+            "action_type": "back",
+            "description": "OCR 搜索：QQ 精确匹配无结果，返回列表改用滚动兜底",
+            "ocr_qq_search_back": state["qq_search_backs"],
+        }
+
+    @staticmethod
+    def _outlook_suggestion_row(entries: list[tuple[str, dict]], idx: int) -> bool:
+        if idx <= 0:
+            return False
+        # 搜索框下拉里的「建议的搜索 / People / Text」，以及联系人卡片
+        # 附近的「联系人提升 / 联系详情 / 发件人:」都不是邮件行，不能点。
+        for text, _ in entries[max(0, idx - 2):min(len(entries), idx + 3)]:
+            if text.startswith("建议的搜索") and ("People" in text or "Text" in text):
+                return True
+            if any(marker in text for marker in
+                   ("联系人提升", "联系详情", "发件人")):
+                return True
+        return False
+
+    def _outlook_search_step(self, state: dict, targets: list[str],
+                             entries: list[tuple[str, dict]],
+                             width: int, height: int) -> dict | None:
+        target = targets[0]
+        key = _compact_ocr(target)
+        if not key:
+            return None
+        rule_state = getattr(self, "_rule_state", None)
+        if isinstance(rule_state, dict):
+            rule_state["ocr_search_active"] = True
+        if state.get("outlook_search_backs", 0) > 0:
+            if state["outlook_search_backs"] >= 2:
+                state["exhausted"] = True
+                return None
+            # 第一次返回可能只是收起键盘，仍在搜索页；再退一次才回邮件列表。
+            state["outlook_search_backs"] += 1
+            return {
+                "action_type": "back",
+                "description": "OCR 搜索：再返回一次退出 Outlook 搜索页",
+            }
+        if not state.get("outlook_search_focused"):
+            state["outlook_search_focused"] = True
+            return {
+                "action_type": "tap",
+                "x": int(width * 0.5),
+                "y": int(height * 0.09),
+                "rule": {"name": "ocr_outlook_search_focus"},
+                "description": "OCR 搜索：点击 Outlook 顶部搜索框",
+                "localization_source": "ocr",
+            }
+        if not state.get("outlook_search_typed"):
+            state["outlook_search_typed"] = True
+            state["outlook_search_committed"] = False
+            state["outlook_search_waits"] = 0
+            return {
+                "action_type": "type",
+                "text": target,
+                "target": target,
+                "search_input": True,
+                "clear_first": True,
+                "rule": {"name": "ocr_outlook_search_type"},
+                "description": f"OCR 搜索：清空旧关键词并输入「{target}」",
+                "localization_source": "ocr",
+            }
+        if not state.get("outlook_search_committed"):
+            # 输入后第一条是联系人卡片；先点「搜索 "XIAOFAN YE"」执行真正的
+            # 邮件搜索，避免直接点 People 卡片进入联系人详情。
+            search_row = next(
+                (element for text, element in entries
+                 if text.startswith("搜索") and key in text),
+                None,
+            )
+            state["outlook_search_committed"] = True
+            state["outlook_search_waits"] = 0
+            if search_row is not None:
+                x, yy = search_row.get("center") or (0, 0)
+                return {
+                    "action_type": "tap",
+                    "x": int(x), "y": int(yy),
+                    "rule": {"name": "ocr_outlook_search_commit"},
+                    "description": f"OCR 搜索：执行邮件搜索「{target}」",
+                    "localization_source": "ocr",
+                }
+        matches = []
+        for idx, (text, element) in enumerate(entries):
+            if (element.get("center") or (0, 0))[1] <= height * 0.12:
+                continue
+            rest = text[len(key):]
+            if not (text == key or (text.startswith(key)
+                                    and _unread_suffix_ok(rest))):
+                continue
+            if self._outlook_suggestion_row(entries, idx):
+                continue
+            matches.append(element)
+        if matches:
+            element = matches[0]
+            x, yy = element.get("center") or (0, 0)
+            state["outlook_search_pending"] = target
+            return {
+                "action_type": "tap",
+                "x": int(x), "y": int(yy),
+                "target": target,
+                "rule": {"name": "ocr_outlook_search_open"},
+                "description": f"OCR 搜索：打开邮件「{target}」",
+                "localization_source": "ocr",
+            }
+        if state.get("outlook_search_waits", 0) < 2:
+            state["outlook_search_waits"] = state.get("outlook_search_waits", 0) + 1
+            return {
+                "action_type": "wait",
+                "description": "OCR 搜索：等待 Outlook 返回搜索结果",
+                "ocr_outlook_search_wait": state["outlook_search_waits"],
+            }
+        state["outlook_search_typed"] = False
+        state["outlook_search_focused"] = False
+        state["outlook_search_waits"] = 0
+        state["outlook_search_backs"] = 1
+        state["search_tried"] = True
+        return {
+            "action_type": "back",
+            "description": "OCR 搜索：Outlook 没有精确匹配，返回邮件列表改用滚动兜底",
         }
 
     def _ocr_list_navigate(self, memory: TaskMemory) -> dict | None:
@@ -2071,10 +2584,45 @@ class ScreenAgent:
         # 微信不暴露控件树：会话页底部没有「通讯录/发现」这两个 Tab，
         # 用它判定“当前不在聊天列表”。冷启动后微信会恢复上次的会话页，
         # 模型会把当前会话当成目标群直接读（item1 因此读成了 llm小组）。
-        on_wechat_tabs = any(
-            text == _compact_ocr("通讯录") for text, _ in entries
-        ) and any(text == _compact_ocr("发现") for text, _ in entries)
+        on_wechat_tabs = len({
+            text for text, element in entries
+            if text in {
+                _compact_ocr("微信"), _compact_ocr("通讯录"),
+                _compact_ocr("发现"), _compact_ocr("我"),
+            }
+            and (element.get("center") or (0, 0))[1] > height * 0.85
+        }) >= 2
+        if not on_wechat_tabs:
+            # OCR 偶尔漏掉底部 Tab；顶部标题是「微信」且没有聊天输入栏时
+            # 仍然是聊天列表，不能当成会话页按返回。
+            on_wechat_tabs = any(
+                text == _compact_ocr("微信")
+                and (element.get("center") or (0, 0))[1] < height * 0.12
+                for text, element in entries
+            ) and not _wechat_chat_page(entries, height)
+        pending = state.get("qq_search_pending")
+        if pending and not wechat:
+            if _is_chat_page(entries):
+                # 刚点的是按群名匹配出来的行/链接：只要下一帧已经是聊天页，
+                # 就补记已进群。标题 OCR 偶尔漏字，不能因此又按返回退出去。
+                state["qq_search_pending"] = None
+                state["qq_search_open_waited"] = False
+                state["entered"] = pending
+                rule_state = getattr(self, "_rule_state", None) or {}
+                rule_state.update({
+                    "entered_group": pending,
+                    "ocr_search_active": False,
+                    "scrolls": 0,
+                    "last_scroll_text": "",
+                    "stagnant": 0,
+                    "list_scrolls": 0,
+                    "list_last_text": "",
+                })
+                self._rule_state = rule_state
+                self._in_target_group = True
+                return None
         # 微信搜索页顶部有「取消」，正文常见「搜索指定内容/最近搜索」；
+        # 新版搜索页顶部是「搜索本地或网络结果」，正文是「最近在搜/大家在搜」。
         # 列表页和会话页都没有这些文案。
         on_search_page = wechat and (
             any(
@@ -2082,10 +2630,17 @@ class ScreenAgent:
                 and (element.get("center") or (0, 0))[1] < height * 0.18
                 for text, element in entries
             )
-            or "搜索指定内容" in joined or "最近搜索" in joined
+            or any(marker in joined for marker in _WECHAT_SEARCH_MARKERS)
         )
         if on_search_page:
-            return self._wechat_search_step(state, targets, entries, height)
+            # 刚通过搜索入口打开的页面：微信会自动聚焦输入框；
+            # 其它情况（上一个任务留下的结果页）先点一下搜索框再输入。
+            state["search_reused"] = (
+                state.get("search_stage") != "entry"
+                or any(marker in joined for marker in ("最常使用", "聊天记录"))
+            )
+            return self._wechat_search_step(
+                state, targets, entries, width, height, image)
         if wechat and state.get("search_stage") == "entry":
             # 刚点了搜索入口：等搜索页出现；两次仍没出现就放弃搜索改滚动。
             if state.get("entry_waits", 0) >= 2:
@@ -2101,12 +2656,31 @@ class ScreenAgent:
                     "ocr_search_entry_wait": state["entry_waits"],
                 }
 
-        if not wechat and ("搜索指定内容" in joined or "最近搜索" in joined):
-            # 被模型带到搜索页：直接返回列表，不输入任何文字
-            return {
-                "action_type": "back",
-                "description": "OCR 兜底：QQ 搜索页不使用，返回列表",
-            }
+        qq_results_tabs = not wechat and all(
+            any(text == _compact_ocr(label) for text, _ in entries)
+            for label in ("全部", "用户", "群聊", "频道")
+        )
+        if not wechat and (
+            any(marker in joined for marker in _QQ_SEARCH_MARKERS)
+            or qq_results_tabs
+        ):
+            # 定时任务连续跑多个 QQ 群时，第二次打开 QQ 常停在上一个群的
+            # 搜索页（入口页或结果页）。直接复用当前搜索框输入本轮目标，
+            # 不要退回主页重开搜索。
+            return self._qq_search_step(state, targets, entries, width, height, image)
+        on_outlook_search = (
+            not wechat
+            and _is_outlook_task(memory.task)
+            and (
+                "建议的搜索" in joined
+                or bool(state.get("outlook_search_typed"))
+                or any(text == _compact_ocr("邮件、事件、人员、文件")
+                       for text, _ in entries)
+            )
+        )
+        if on_outlook_search:
+            return self._outlook_search_step(
+                state, targets, entries, width, height)
         for target in targets:
             key = _compact_ocr(target)
             if not key:
@@ -2194,11 +2768,16 @@ class ScreenAgent:
                 continue
             # 两级规则：先找逐字符完全一致的群名；大小写不同的只记录为歧义候选，
             # 绝不自动点进去。列表里的「未读数」后缀允许（llm小组(3)）。
-            exact = [element for text, element in entries if text == key and _is_list_text(text)]
+            exact = [
+                element for text, element in entries
+                if text == key and _is_list_text(text)
+                and (element.get("center") or (0, 0))[1] > height * 0.12
+            ]
             prefixed = [
                 element for text, element in entries
                 if text.startswith(key) and _unread_suffix_ok(text[len(key):])
                 and _is_list_text(text)
+                and (element.get("center") or (0, 0))[1] > height * 0.12
             ]
             variants = [
                 text for text, _element in entries
@@ -2217,13 +2796,36 @@ class ScreenAgent:
                 for element in candidates
             }
             if len(centers) > 1:
-                labels = []
-                for element in candidates:
-                    label = str(element.get("text") or "").strip()
-                    if label and label not in labels:
-                        labels.append(label)
-                raise rule_policy.AmbiguousGroupName(target, labels)
+                if _is_outlook_task(memory.task):
+                    # Outlook 同一发件人多封邮件：首屏取最上面一封。
+                    candidates.sort(
+                        key=lambda element: (element.get("center") or (0, 0))[1])
+                    candidates = candidates[:1]
+                else:
+                    labels = []
+                    for element in candidates:
+                        label = str(element.get("text") or "").strip()
+                        if label and label not in labels:
+                            labels.append(label)
+                    raise rule_policy.AmbiguousGroupName(target, labels)
             return self._ocr_tap_entry(target, candidates[0])
+
+        if (_is_outlook_task(memory.task) and on_list
+                and not state.get("search_tried")
+                and not state.get("outlook_search_typed")):
+            # Outlook 首屏没有目标时直接打开搜索，不要先向下滑一屏：
+            # 搜索入口固定在右上角，滚动只会多花一步、还可能把首屏目标滑走。
+            state["search_stage"] = "entry"
+            state["outlook_search_focused"] = False
+            return {
+                "action_type": "tap",
+                "x": int(width * 0.93),
+                "y": int(height * 0.086),
+                "target": "搜索",
+                "rule": {"name": "search_entry"},
+                "description": "OCR 首屏没有目标，直接打开 Outlook 搜索",
+                "localization_source": "ocr",
+            }
 
         if not state.get("search_tried") and not state.get("search_stage"):
             # 三级定位：搜索入口 → YOLO 视觉 → 列表滚动。
@@ -2391,6 +2993,10 @@ class ScreenAgent:
             self._rule_state = state = {}
         if state.get("disabled"):
             return None
+        if state.get("ocr_search_active"):
+            # OCR 已接管搜索页：规则无需再 dump 控件树，省掉 QQ 上最容易
+            # 卡十几次的超时等待。
+            return None
         if getattr(self, "tree_unsupported", False):
             # 微信已知无控件树：规则快路直接跳过，交给截图/OCR 路径
             return None
@@ -2541,8 +3147,15 @@ class ScreenAgent:
         if action_type != "tap":
             return
         rule_name = str((action.get("rule") or {}).get("name") or "")
-        if rule_name in {"open_group", "search_result"} or action.get("ocr_list_hit"):
+        if rule_name in {
+            "open_group", "search_result",
+            "ocr_qq_search_open", "ocr_outlook_search_open",
+        } or action.get("ocr_list_hit"):
             self._in_target_group = True
+            rule_state = getattr(self, "_rule_state", None)
+            if isinstance(rule_state, dict):
+                rule_state["entered_group"] = (
+                    action.get("target") or rule_name or True)
             return
         memory = getattr(self, "last_memory", None)
         targets = rule_policy.extract_quoted_targets(getattr(memory, "task", "") or "")
@@ -2777,13 +3390,14 @@ class ScreenAgent:
             and getattr(config, "COMPLETION_CHECK", "decision") == "decision"
         )
         self._last_observation_scope = "pre_action" if merged_active else "post_action"
+        self._current_step_rule_hit = False
         started = time.time()
         # 纯控件树决策开关打开时，非合并模式也先试规则快路：命中就不截图、不发视觉请求
         tree_only = bool(getattr(config, "TREE_ONLY_DECISION", False))
         rule_action = self._rule_action(memory) if (merged_active or tree_only) else None
         in_group = bool((getattr(self, "_rule_state", None) or {}).get("entered_group"))
-        ocr_nav_app = _is_qq_task(memory.task) or bool(
-            getattr(self, "tree_unsupported", False))
+        ocr_nav_app = (_is_qq_task(memory.task) or _is_outlook_task(memory.task)
+                       or bool(getattr(self, "tree_unsupported", False)))
         if rule_action is None and ocr_nav_app and not in_group:
             # 群定位兜底：规则路径（首屏 → 搜索 → 滚动）都没结论时，用截图 OCR
             # 在列表里精确匹配 + 滚动；微信没有控件树，也用它先退回列表再精确匹配。
@@ -2793,6 +3407,7 @@ class ScreenAgent:
                 rule_action.setdefault("rule", {"name": "ocr_list"})
         if rule_action is not None:
             action = rule_action
+            self._current_step_rule_hit = True
             timings["rule_hit"] = True
             timings["rule_name"] = action["rule"]["name"]
             timings["rule_saved_calls"] = 1
@@ -2828,6 +3443,8 @@ class ScreenAgent:
             timings.update(getattr(self, "_last_decision_timings", {}) or {})
         timings["decide_total"] = round(time.time() - started, 2)
         action = self._guard_window_completion(action, memory)
+        action = self._guard_stalled_reading(action, memory)
+        action = self._guard_chat_scroll_step(action, memory)
         # 决策期间用户可能已经点了「终止」：动作还没执行，这里是最安全的停下点
         if self._cancelled():
             raise ScanCancelled("收到终止请求")
@@ -3114,13 +3731,13 @@ class ScreenAgent:
         return {
             "provider": getattr(config, "ACTIVE_PROVIDER", "unknown"),
             "model": getattr(self, "model", ""),
-            # 回退驱动下任务摘要要明确标注“不是完整链路”
+            # adb_dump 下任务摘要要明确标注“不是完整链路”
             "driver": driver,
-            "driver_mode": getattr(config, "SCREEN_DRIVER", "auto"),
+            "driver_mode": getattr(config, "SCREEN_DRIVER", "adb_dump"),
             "full_pipeline": driver == "uiautomator2",
             "driver_note": (
                 "" if driver == "uiautomator2"
-                else "ADB dump 回退：截图/控件树/点击可用，但本次不是完整 uiautomator2 链路"
+                else "ADB dump：截图/控件树/点击可用，但本次不是完整 uiautomator2 链路"
             ),
             "steps": int(steps),
             "calls": len(events),

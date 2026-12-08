@@ -47,12 +47,12 @@ SEARCH_PAGE_XML = (
 )
 
 
-def test_stale_search_page_backs_out_before_list_scroll():
+def test_stale_search_page_is_adopted_instead_of_backing_out():
     action = rule_policy.decide(
         make_ctx(SEARCH_PAGE_XML, "打开QQ，搜索「逗鱼时刻素材3群」并进入"))
     assert action is not None
-    assert action["action_type"] == "back"
-    assert action["rule"]["name"] == "leave_search"
+    assert action["action_type"] == "wait"
+    assert action["rule"]["name"] == "search_wait"
 
 
 def test_stale_other_chat_page_backs_out_to_list():
@@ -386,6 +386,116 @@ def test_search_entry_types_exact_name_into_search_box():
     assert action["search_input"] is True
     assert action["resource_id"] == "com.tencent.mobileqq:id/kbs"
     assert state["search_stage"] == "result"
+
+
+QQ_SEARCH_PAGE_XML = (
+    '<hierarchy><node bounds="[0,0][1080,2374]">'
+    '<node text="" content-desc="搜索" resource-id="com.tencent.mobileqq:id/ztq" '
+    'class="android.view.ViewGroup" clickable="true" bounds="[0,244][1080,405]" />'
+    '<node text="搜索指定内容" resource-id="com.tencent.mobileqq:id/kbs" '
+    'class="android.widget.TextView" clickable="false" bounds="[43,386][1037,437]" />'
+    '<node text="最近搜索" class="android.widget.TextView" '
+    'bounds="[43,676][195,778]" />'
+    '</node></hierarchy>'
+)
+
+
+def test_find_search_input_accepts_qq_top_clickable_search_container():
+    box = rule_policy.find_search_input(QQ_SEARCH_PAGE_XML)
+
+    assert box is not None
+    assert box["center"] == (540, 324)
+    assert box["resource_id"] == "com.tencent.mobileqq:id/ztq"
+    assert box["clickable"] is True
+
+
+def test_find_search_input_accepts_top_edit_even_with_message_input_id():
+    xml = (
+        '<hierarchy><node bounds="[0,0][1080,2374]">'
+        '<node text="" resource-id="com.tencent.mobileqq:id/input" '
+        'class="android.widget.EditText" clickable="true" bounds="[43,244][1037,405]" />'
+        '<node text="搜索指定内容" class="android.widget.TextView" '
+        'bounds="[43,386][1037,437]" />'
+        '</node></hierarchy>'
+    )
+
+    box = rule_policy.find_search_input(xml)
+
+    assert box is not None
+    assert box["center"] == (540, 324)
+
+
+def test_search_result_prefers_top_group_row_over_input_and_ai_rows():
+    """QQ 搜索页里关键词、群聊结果、AI搜索结果会同时逐字一致，只点群聊结果。"""
+    xml = (
+        '<hierarchy><node bounds="[0,0][1080,2374]">'
+        '<node text="COMP7503 作业通知群" class="android.widget.EditText" '
+        'bounds="[43,140][1037,220]" />'
+        '<node text="群聊" class="android.widget.TextView" bounds="[43,340][300,380]" />'
+        '<node text="COMP7503 作业通知群" class="android.widget.TextView" '
+        'bounds="[200,400][800,450]" />'
+        '<node text="搜索综合结果（人/群/频道等更多内容）" '
+        'class="android.widget.TextView" bounds="[0,600][1080,660]" />'
+        '<node text="COMP7503 作业通知群" class="android.widget.TextView" '
+        'bounds="[100,700][700,750]" />'
+        '<node text="AI搜索" class="android.widget.TextView" bounds="[0,800][1080,860]" />'
+        '<node text="COMP7503 作业通知群" class="android.widget.TextView" '
+        'bounds="[100,880][700,930]" />'
+        '</node></hierarchy>'
+    )
+    state = {"search_stage": "result", "search_attempted": True}
+
+    action = rule_policy.decide(
+        make_ctx(xml, "打开「COMP7503 作业通知群」", state=state))
+
+    assert action is not None
+    assert action["action_type"] == "tap"
+    assert action["rule"]["name"] == "search_result"
+    assert (action["x"], action["y"]) == (500, 425)
+
+
+def test_search_entry_taps_box_before_typing():
+    state = {"search_stage": "entry", "search_attempted": True}
+    ctx = make_ctx(QQ_SEARCH_PAGE_XML, "打开「COMP7503 作业通知群」", state=state)
+
+    tap = rule_policy.decide(ctx)
+
+    assert tap["action_type"] == "tap"
+    assert tap["rule"]["name"] == "search_box_tap"
+    assert (tap["x"], tap["y"]) == (540, 324)
+    assert state["search_stage"] == "entry"
+    assert state["search_box_tapped"] is True
+
+    typed = rule_policy.decide(ctx)
+
+    assert typed["action_type"] == "type"
+    assert typed["rule"]["name"] == "search_type"
+    assert typed["text"] == "COMP7503 作业通知群"
+    assert state["search_stage"] == "result"
+
+
+def test_search_entry_retries_wait_before_giving_up_on_missing_box():
+    xml = (
+        '<hierarchy><node bounds="[0,0][1080,2374]">'
+        '<node text="搜索指定内容" class="android.widget.TextView" '
+        'bounds="[43,386][1037,437]" />'
+        '<node text="最近搜索" class="android.widget.TextView" '
+        'bounds="[43,676][195,778]" />'
+        '</node></hierarchy>'
+    )
+    state = {"search_stage": "entry", "search_attempted": True}
+    ctx = make_ctx(xml, "打开「COMP7503 作业通知群」", state=state)
+
+    first = rule_policy.decide(ctx)
+    second = rule_policy.decide(ctx)
+    third = rule_policy.decide(ctx)
+
+    assert first["action_type"] == "wait"
+    assert first["rule"]["name"] == "search_wait"
+    assert second["action_type"] == "wait"
+    assert third is None
+    assert state["search_stage"] is None
+    assert state["search_failed"] == "no_input"
 
 
 def test_search_ascii_fallback_on_adb_dump():

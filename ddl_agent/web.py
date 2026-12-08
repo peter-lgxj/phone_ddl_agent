@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import json
 import os
 import threading
 from datetime import datetime
@@ -12,6 +13,11 @@ from flask import Blueprint, jsonify, render_template, request, send_file
 
 from device_lock import device_lock
 
+from .output import export_outputs
+from .records import (
+    OVERRIDES_FILENAME, load_overrides, record_from_payload, record_identity,
+    save_overrides,
+)
 from .monitor.config import (
     ConfigError, MonitorConfig, add_from_text, load_config, parse_monitor_text,
     remove_source, save_config, set_enabled, update_source,
@@ -38,6 +44,8 @@ _scan = {
     "total_sources": None,
 }
 _LOOPBACK = {"127.0.0.1", "::1", None}
+# 日程人工维护的版本号：让页面即使在同一秒内修改也能刷新日历 iframe
+_record_revision = 0
 
 
 def _write_denied():
@@ -98,6 +106,105 @@ def _config_payload() -> dict:
         "schedule": config.schedule,
         "interval_minutes": config.interval_minutes,
     }
+
+
+def _output_dir() -> Path:
+    return _project_path(load_config(CONFIG_PATH).output_dir)
+
+
+def _overrides_path() -> Path:
+    return _project_path(load_config(CONFIG_PATH).state_dir) / OVERRIDES_FILENAME
+
+
+def _records_payload() -> dict:
+    """读取最近一次导出的 data.json；旧文件缺 id 时补算，保证页面能操作。"""
+    empty = {
+        "records": [],
+        "record_counts": {"total": 0, "confirmed": 0, "uncertain": 0, "missing_deadline": 0},
+        "records_generated_at": None,
+    }
+    path = _output_dir() / "data.json"
+    if not path.is_file():
+        return empty
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return empty
+    if not isinstance(payload, dict):
+        return empty
+    records = []
+    for item in payload.get("records") or []:
+        if not isinstance(item, dict):
+            continue
+        record = dict(item)
+        if not record.get("id"):
+            record["id"] = record_identity(record_from_payload(record))
+        records.append(record)
+    return {
+        "records": records,
+        "record_counts": payload.get("counts") or empty["record_counts"],
+        "records_generated_at": payload.get("generated_at"),
+    }
+
+
+def _status_payload() -> dict:
+    with _guard:
+        scan = dict(_scan)
+        revision = _record_revision
+    return {**_config_payload(), **scan, **_records_payload(),
+            "records_revision": revision}
+
+
+def _read_records(out: Path) -> list[dict]:
+    path = out / "data.json"
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    records = payload.get("records") if isinstance(payload, dict) else None
+    if not isinstance(records, list):
+        raise ValueError("data.json 缺少 records 数组")
+    return [dict(item) for item in records if isinstance(item, dict)]
+
+
+def _payload_record_id(item: dict) -> str:
+    return str(item.get("id") or record_identity(record_from_payload(item)))
+
+
+def _normalize_deadline(value) -> str | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError as exc:
+        raise ValueError("截止时间格式不正确") from exc
+    parsed = parsed.replace(tzinfo=TZ) if parsed.tzinfo is None else parsed.astimezone(TZ)
+    return parsed.isoformat(timespec="seconds")
+
+
+def _apply_record_changes(current: dict, changes: dict) -> dict:
+    item = dict(current)
+    item["id"] = _payload_record_id(current)
+    if "task_name" in changes:
+        name = str(changes["task_name"] or "").strip()
+        if not name:
+            raise ValueError("任务名称不能为空")
+        item["task_name"] = name
+    if "course" in changes:
+        item["course"] = str(changes["course"] or "").strip() or None
+    if "deadline" in changes:
+        item["deadline"] = _normalize_deadline(changes["deadline"])
+    if "status" in changes:
+        status = str(changes["status"] or "").strip()
+        if status not in ("uncertain", "confirmed"):
+            raise ValueError("status 只能是 uncertain 或 confirmed")
+        item["status"] = status
+    if item.get("status") == "confirmed" and not item.get("deadline"):
+        raise ValueError("确认前请先填写截止时间")
+    return item
+
+
+def _rewrite_outputs(out: Path, records: list[dict]) -> None:
+    """用当前记录重写 data.json / deadlines.ics / calendar.html，保持三者一致。"""
+    export_outputs([record_from_payload(item) for item in records], out, datetime.now(TZ))
 
 
 def _build_scan_config(payload: dict) -> tuple[MonitorConfig, bool]:
@@ -166,9 +273,7 @@ def page():
 
 @blueprint.get("/api/ddl")
 def status():
-    with _guard:
-        scan = dict(_scan)
-    return jsonify({**_config_payload(), **scan})
+    return jsonify(**_status_payload())
 
 
 @blueprint.post("/api/ddl/sources")
@@ -251,6 +356,136 @@ def update_source_api(source_id: str):
             return jsonify(error=str(exc)), 400
         save_config(config, CONFIG_PATH)
     return jsonify(**_config_payload())
+
+
+@blueprint.patch("/api/ddl/records/<record_id>")
+def update_record(record_id: str):
+    """修改待确认日程的内容，或把它标记为已确认。"""
+    global _record_revision
+    denied = _write_denied()
+    if denied:
+        return denied
+    payload = request.get_json(silent=True) or {}
+    changes = {key: payload[key] for key in ("task_name", "course", "deadline", "status")
+               if key in payload}
+    if not changes:
+        return jsonify(error="task_name / course / deadline / status 至少要提供一个"), 400
+    with _guard:
+        if _scan["running"]:
+            return jsonify(error="扫描中不能修改日程"), 409
+        out = _output_dir()
+        try:
+            records = _read_records(out)
+        except FileNotFoundError:
+            return jsonify(error="还没有扫描结果"), 404
+        except (OSError, ValueError) as exc:
+            return jsonify(error=f"读取 data.json 失败：{exc}"), 500
+        position = next((index for index, item in enumerate(records)
+                         if _payload_record_id(item) == record_id), None)
+        if position is None:
+            return jsonify(error="日程不存在"), 404
+        current = records[position]
+        if current.get("status") != "uncertain":
+            return jsonify(error="只有待确认的日程可以修改或确认"), 400
+        try:
+            updated = _apply_record_changes(current, changes)
+        except ValueError as exc:
+            return jsonify(error=str(exc)), 400
+        overrides = load_overrides(_overrides_path())
+        edits = dict(overrides.get("edits") or {})
+        edits[record_id] = {
+            "task_name": updated["task_name"],
+            "course": updated.get("course"),
+            "deadline": updated.get("deadline"),
+            "status": updated["status"],
+            "updated_at": datetime.now(TZ).isoformat(timespec="seconds"),
+        }
+        overrides["edits"] = edits
+        save_overrides(_overrides_path(), overrides)
+        records[position] = updated
+        try:
+            _rewrite_outputs(out, records)
+        except Exception as exc:  # noqa: BLE001 - 写盘失败要回报给页面
+            return jsonify(error=f"写入日程文件失败：{exc}"), 500
+        _record_revision += 1
+    return jsonify(**_status_payload())
+
+
+@blueprint.delete("/api/ddl/records/<record_id>")
+def delete_record(record_id: str):
+    """手动删除一条已扫描出的日程，并从三个导出文件中一并移除。"""
+    global _record_revision
+    denied = _write_denied()
+    if denied:
+        return denied
+    with _guard:
+        if _scan["running"]:
+            return jsonify(error="扫描中不能删除日程"), 409
+        out = _output_dir()
+        try:
+            records = _read_records(out)
+        except FileNotFoundError:
+            return jsonify(error="还没有扫描结果"), 404
+        except (OSError, ValueError) as exc:
+            return jsonify(error=f"读取 data.json 失败：{exc}"), 500
+        position = next((index for index, item in enumerate(records)
+                         if _payload_record_id(item) == record_id), None)
+        if position is None:
+            return jsonify(error="日程不存在"), 404
+        overrides = load_overrides(_overrides_path())
+        deleted = list(overrides.get("deleted") or [])
+        if record_id not in deleted:
+            deleted.append(record_id)
+        overrides["deleted"] = deleted
+        edits = dict(overrides.get("edits") or {})
+        edits.pop(record_id, None)
+        overrides["edits"] = edits
+        save_overrides(_overrides_path(), overrides)
+        records.pop(position)
+        try:
+            _rewrite_outputs(out, records)
+        except Exception as exc:  # noqa: BLE001 - 写盘失败要回报给页面
+            return jsonify(error=f"写入日程文件失败：{exc}"), 500
+        _record_revision += 1
+    return jsonify(**_status_payload())
+
+
+@blueprint.post("/api/ddl/records/clear")
+def clear_records():
+    """清空历史日程与扫描缓存，让下一轮只记录重新扫到的内容。
+
+    只清数据，不动 ``sources.yaml``；候选/消息/游标一起清掉，否则重扫会
+    直接复用旧候选，旧日程又会被原样写回来。
+    """
+    global _record_revision
+    denied = _write_denied()
+    if denied:
+        return denied
+    with _guard:
+        if _scan["running"]:
+            return jsonify(error="扫描中不能清空记录"), 409
+        out = _output_dir()
+        try:
+            cleared_count = len(_read_records(out))
+        except (OSError, ValueError, json.JSONDecodeError):
+            cleared_count = 0
+
+        config = load_config(CONFIG_PATH)
+        state = _project_path(config.state_dir)
+        for name in ("candidates.jsonl", "messages.jsonl", "cursors.json",
+                     OVERRIDES_FILENAME):
+            (state / name).unlink(missing_ok=True)
+        (out / "deadlines.xlsx").unlink(missing_ok=True)
+
+        try:
+            export_outputs([], out, datetime.now(TZ))
+        except Exception as exc:  # noqa: BLE001 - 写盘失败要回报给页面
+            return jsonify(error=f"清空日程失败：{exc}"), 500
+
+        _scan.update(result=None, error=None, started_at=None, finished_at=None,
+                     current_source=None, total_sources=None)
+        _record_revision += 1
+    return jsonify(cleared_count=cleared_count, **_status_payload())
 
 
 @blueprint.post("/api/ddl/scan")

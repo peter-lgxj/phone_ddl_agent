@@ -150,6 +150,26 @@
     .errors{margin:14px 0 0;padding:12px 14px;border-radius:11px;background:var(--bad-soft);color:var(--bad);font-size:13px;white-space:pre-wrap}
     .errors b{display:block;margin-bottom:4px}
 
+    ul.records{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:10px}
+    li.record{display:flex;align-items:flex-start;gap:12px;border:1px solid var(--line);border-radius:13px;padding:12px 14px;background:#fcfdff;flex-wrap:wrap}
+    li.record:hover{border-color:#cfe0f7}
+    .chip.confirmed{background:var(--ok-soft);color:var(--ok)}
+    .chip.uncertain{background:var(--warn-soft);color:var(--warn)}
+    .chip.missing{background:#f1f5f9;color:#475569}
+    .rec-name{font-weight:600;min-width:0;overflow-wrap:anywhere}
+    .rec-meta{font-size:12.5px;color:var(--muted);display:flex;gap:6px 12px;flex-wrap:wrap;margin-top:3px}
+    .rec-meta .src{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}
+    .rec-edit{display:flex;gap:10px;flex-wrap:wrap;flex-basis:100%;border-top:1px dashed var(--line);padding-top:12px;margin-top:2px;align-items:flex-end}
+    .rec-edit label{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--muted);min-width:0}
+    .rec-edit label.name{flex:1 1 200px}
+    .rec-edit label.course{flex:0 1 140px}
+    .rec-edit label.when{flex:0 1 200px}
+    .rec-edit input{border:1px solid #cfd9e8;border-radius:9px;padding:8px 10px;font:inherit;background:#fff;min-width:0}
+    .rec-edit input:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px rgba(37,99,235,.12)}
+    .rec-edit .rec-edit-actions{display:flex;gap:8px;flex-wrap:wrap}
+    .icon-btn.primary{background:var(--accent);color:#fff}
+    .icon-btn.primary:hover:not(:disabled){background:#1d4ed8;color:#fff}
+
     .cal-shell{position:relative;border:1px solid var(--line);border-radius:13px;overflow:hidden;background:#fbfdff}
     iframe#calendar{display:block;width:100%;border:0;height:clamp(520px,74vh,900px);background:#fff}
     .cal-skel{position:absolute;inset:0;display:grid;place-items:center;background:#fbfdff;color:var(--muted);font-size:13.5px;gap:10px}
@@ -239,10 +259,28 @@
     <div class="results" id="scan-results"></div>
   </section>
 
+  <section class="card" aria-labelledby="t-records">
+    <div class="toolbar">
+      <div>
+        <h2 id="t-records"><span class="step" aria-hidden="true">3</span>日程管理</h2>
+        <p class="hint">已扫描出的日程可直接删除；「清空记录」会同时清掉历史扫描缓存，之后重新扫描只记录新读到的内容。</p>
+      </div>
+      <div class="row-actions">
+        <span class="count" id="record-count">0 条</span>
+        <button class="btn ghost" id="records-clear" type="button">清空记录</button>
+        <button class="btn ghost" id="records-refresh" type="button">刷新</button>
+      </div>
+    </div>
+    <div id="records-region" aria-live="polite">
+      <ul class="records" id="records"></ul>
+      <div id="records-fallback"></div>
+    </div>
+  </section>
+
   <section class="card" aria-labelledby="t-cal">
     <div class="toolbar">
       <div>
-        <h2 id="t-cal"><span class="step" aria-hidden="true">3</span>日历</h2>
+        <h2 id="t-cal"><span class="step" aria-hidden="true">4</span>日历</h2>
         <p class="hint" id="cal-meta">完成扫描后，日历会显示在这里。</p>
       </div>
       <div class="row-actions">
@@ -276,6 +314,9 @@
     confirmId: null,
     confirmTimer: null,
     editingId: null,
+    editingRecordId: null,
+    recordConfirmId: null,
+    recordsSig: '',
     busy: false,
     scanStarting: false,
     scanTimer: null,
@@ -354,6 +395,8 @@
     cancel.querySelector('.label').textContent = cancelling ? '终止中…' : '终止';
     cancel.setAttribute('aria-busy', cancelling ? 'true' : 'false');
     $('add-source').disabled = state.busy || state.scanStarting;
+    $('records-clear').disabled = locked;
+    $('records-refresh').disabled = locked;
     document.querySelectorAll('.icon-btn, .switch input').forEach((el) => {
       el.disabled = locked;
     });
@@ -866,6 +909,271 @@
     await refreshNow();
   }
 
+  /* ---------------- 日程管理 ---------------- */
+  const RECORD_STATUS = {
+    confirmed: {cls: 'confirmed', label: '已确认'},
+    uncertain: {cls: 'uncertain', label: '待确认'},
+    missing_deadline: {cls: 'missing', label: '缺时间'},
+  };
+
+  function recordStatus(record) {
+    return RECORD_STATUS[record.status] || {cls: 'missing', label: record.status || '未知'};
+  }
+
+  function fmtRecordDeadline(record) {
+    return record.deadline ? record.deadline.replace('T', ' ').slice(0, 16) : '未填写截止时间';
+  }
+
+  function renderRecords() {
+    const list = $('records');
+    const fallback = $('records-fallback');
+    const records = (state.data && state.data.records) || [];
+    const running = !!(state.data && state.data.running);
+    const locked = running || state.busy;
+    const sig = JSON.stringify(records.map((r) => [r.id, r.task_name, r.course, r.deadline, r.status]))
+      + '|' + state.editingRecordId + '|' + state.recordConfirmId + '|' + locked + '|' + (state.data ? '1' : '0');
+    if (sig === state.recordsSig) return;
+    state.recordsSig = sig;
+    $('record-count').textContent = records.length + ' 条';
+    list.textContent = '';
+    fallback.textContent = '';
+
+    if (!state.data) {
+      for (let i = 0; i < 2; i += 1) {
+        const li = document.createElement('li');
+        li.className = 'skel';
+        li.setAttribute('aria-hidden', 'true');
+        list.appendChild(li);
+      }
+      return;
+    }
+
+    if (!records.length) {
+      const box = document.createElement('div');
+      box.className = 'empty';
+      const title = document.createElement('b');
+      title.textContent = '还没有可管理的日程';
+      box.appendChild(title);
+      box.appendChild(document.createTextNode('完成一次扫描后，这里会列出已识别出的截止时间。'));
+      fallback.appendChild(box);
+      return;
+    }
+
+    records.forEach((record) => {
+      const meta = recordStatus(record);
+      const uncertain = record.status === 'uncertain';
+      const li = document.createElement('li');
+      li.className = 'record';
+      li.dataset.status = record.status || '';
+
+      const chip = document.createElement('span');
+      chip.className = 'chip ' + meta.cls;
+      chip.textContent = meta.label;
+
+      const grow = document.createElement('div');
+      grow.className = 'grow';
+      const name = document.createElement('div');
+      name.className = 'rec-name';
+      name.textContent = record.task_name || '（未命名）';
+      const info = document.createElement('div');
+      info.className = 'rec-meta';
+      if (record.course) {
+        const course = document.createElement('span');
+        course.textContent = record.course;
+        info.appendChild(course);
+      }
+      const when = document.createElement('span');
+      when.textContent = fmtRecordDeadline(record);
+      info.appendChild(when);
+      if (record.source) {
+        const src = document.createElement('span');
+        src.className = 'src';
+        src.textContent = record.source;
+        src.title = record.source;
+        info.appendChild(src);
+      }
+      grow.appendChild(name);
+      grow.appendChild(info);
+
+      const actions = document.createElement('div');
+      actions.className = 'row-actions';
+
+      if (uncertain) {
+        const edit = document.createElement('button');
+        edit.type = 'button';
+        edit.className = 'icon-btn';
+        edit.textContent = state.editingRecordId === record.id ? '收起' : '编辑';
+        edit.disabled = locked;
+        edit.addEventListener('click', () => {
+          state.editingRecordId = state.editingRecordId === record.id ? null : record.id;
+          state.recordsSig = '';
+          renderRecords();
+        });
+        actions.appendChild(edit);
+
+        const confirm = document.createElement('button');
+        confirm.type = 'button';
+        confirm.className = 'icon-btn primary';
+        confirm.textContent = '确认';
+        confirm.title = '确认这条日程，确认后会进入日历';
+        confirm.disabled = locked;
+        confirm.addEventListener('click', () => confirmRecord(record));
+        actions.appendChild(confirm);
+      }
+
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'icon-btn danger' + (state.recordConfirmId === record.id ? ' confirm' : '');
+      remove.textContent = state.recordConfirmId === record.id ? '确认删除' : '删除';
+      remove.disabled = locked;
+      remove.addEventListener('click', () => askDeleteRecord(record, remove));
+      actions.appendChild(remove);
+
+      li.appendChild(chip);
+      li.appendChild(grow);
+      li.appendChild(actions);
+      if (uncertain && state.editingRecordId === record.id) {
+        li.appendChild(buildRecordEditor(record, locked));
+      }
+      list.appendChild(li);
+    });
+  }
+
+  function buildRecordEditor(record, locked) {
+    const form = document.createElement('form');
+    form.className = 'rec-edit';
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      saveRecord(record, {
+        task_name: nameInput.value,
+        course: courseInput.value,
+        deadline: whenInput.value || null,
+      });
+    });
+
+    const nameLabel = document.createElement('label');
+    nameLabel.className = 'name';
+    nameLabel.textContent = '任务名称';
+    const nameInput = document.createElement('input');
+    nameInput.type = 'text';
+    nameInput.value = record.task_name || '';
+    nameLabel.appendChild(nameInput);
+
+    const courseLabel = document.createElement('label');
+    courseLabel.className = 'course';
+    courseLabel.textContent = '课程（可空）';
+    const courseInput = document.createElement('input');
+    courseInput.type = 'text';
+    courseInput.value = record.course || '';
+    courseLabel.appendChild(courseInput);
+
+    const whenLabel = document.createElement('label');
+    whenLabel.className = 'when';
+    whenLabel.textContent = '截止时间';
+    const whenInput = document.createElement('input');
+    whenInput.type = 'datetime-local';
+    whenInput.value = record.deadline ? record.deadline.slice(0, 16) : '';
+    whenLabel.appendChild(whenInput);
+
+    const group = document.createElement('div');
+    group.className = 'rec-edit-actions';
+    const save = document.createElement('button');
+    save.type = 'submit';
+    save.className = 'icon-btn primary';
+    save.textContent = '保存修改';
+    save.disabled = locked;
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.className = 'icon-btn';
+    cancel.textContent = '取消';
+    cancel.addEventListener('click', () => {
+      state.editingRecordId = null;
+      state.recordsSig = '';
+      renderRecords();
+    });
+    group.appendChild(save);
+    group.appendChild(cancel);
+
+    form.appendChild(nameLabel);
+    form.appendChild(courseLabel);
+    form.appendChild(whenLabel);
+    form.appendChild(group);
+    return form;
+  }
+
+  async function saveRecord(record, changes) {
+    if (state.busy) return;
+    state.busy = true;
+    syncControls();
+    try {
+      const data = await api('/api/ddl/records/' + encodeURIComponent(record.id), {
+        method: 'PATCH',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(changes),
+      });
+      state.editingRecordId = null;
+      state.recordsSig = '';
+      apply(data);
+      toast(changes.status === 'confirmed' ? '已确认「' + record.task_name + '」' : '已保存修改');
+    } catch (error) {
+      toast(error.message, 'error');
+    } finally {
+      state.busy = false;
+      state.recordsSig = '';
+      renderRecords();
+      syncControls();
+    }
+  }
+
+  async function confirmRecord(record) {
+    if (!record.deadline) {
+      toast('这条日程还没有截止时间，请先编辑补全后再确认', 'warn');
+      state.editingRecordId = record.id;
+      state.recordsSig = '';
+      renderRecords();
+      return;
+    }
+    await saveRecord(record, {status: 'confirmed'});
+  }
+
+  function askDeleteRecord(record, button) {
+    if (state.recordConfirmId === record.id) {
+      state.recordConfirmId = null;
+      deleteRecord(record);
+      return;
+    }
+    // 原地切换按钮文案，不重建列表；同时把其它待确认按钮恢复为「删除」
+    document.querySelectorAll('#records .icon-btn.danger.confirm').forEach((el) => {
+      el.textContent = '删除';
+      el.classList.remove('confirm');
+    });
+    state.recordConfirmId = record.id;
+    if (button) {
+      button.textContent = '确认删除';
+      button.classList.add('confirm');
+    }
+  }
+
+  async function deleteRecord(record) {
+    if (state.busy) return;
+    state.busy = true;
+    syncControls();
+    try {
+      const data = await api('/api/ddl/records/' + encodeURIComponent(record.id), {method: 'DELETE'});
+      if (state.editingRecordId === record.id) state.editingRecordId = null;
+      state.recordsSig = '';
+      apply(data);
+      toast('已删除「' + record.task_name + '」');
+    } catch (error) {
+      toast('删除失败：' + error.message, 'error');
+    } finally {
+      state.busy = false;
+      state.recordsSig = '';
+      renderRecords();
+      syncControls();
+    }
+  }
+
   /* ---------------- 日历 ---------------- */
   function applyCalendar() {
     const data = state.data;
@@ -885,7 +1193,8 @@
       ? '上次生成 ' + generated.replace('T', ' ') + ' · 每轮扫描后自动更新'
       : '每轮扫描后自动更新';
 
-    const key = generated || (data.result && data.result.cycle_id) || 'ready';
+    const key = (generated || (data.result && data.result.cycle_id) || 'ready')
+      + '|' + (data.records_revision || 0);
     if (key !== state.calendarKey) {
       state.calendarKey = key;
       loadCalendar();
@@ -914,9 +1223,17 @@
     if (!data || data.running || !data.sources.some((s) => s.id === state.editingId)) {
       state.editingId = null;
     }
+    const records = (data && data.records) || [];
+    if (!records.some((r) => r.id === state.recordConfirmId)) {
+      state.recordConfirmId = null;
+    }
+    if (!data || data.running || !records.some((r) => r.id === state.editingRecordId)) {
+      state.editingRecordId = null;
+    }
     renderSources();
     renderStatus();
     renderResults();
+    renderRecords();
     applyCalendar();
     syncControls();
   }
@@ -1046,12 +1363,64 @@
     loadCalendar();
   });
 
+  $('records-refresh').addEventListener('click', () => {
+    state.recordsSig = '';
+    refreshNow();
+  });
+
+  let clearArmed = false;
+  let clearTimer = null;
+
+  function disarmClear() {
+    clearTimeout(clearTimer);
+    clearArmed = false;
+    const button = $('records-clear');
+    button.textContent = '清空记录';
+    button.classList.add('ghost');
+    button.classList.remove('danger');
+  }
+
+  $('records-clear').addEventListener('click', async () => {
+    if (state.busy) return;
+    const button = $('records-clear');
+    if (!clearArmed) {
+      clearArmed = true;
+      button.textContent = '确认清空';
+      button.classList.remove('ghost');
+      button.classList.add('danger');
+      clearTimer = setTimeout(disarmClear, 4000);
+      return;
+    }
+    clearTimeout(clearTimer);
+    state.busy = true;
+    button.textContent = '清空中…';
+    syncControls();
+    try {
+      const data = await api('/api/ddl/records/clear', {method: 'POST'});
+      state.recordsSig = '';
+      state.calendarKey = null;
+      apply(data);
+      toast(data.cleared_count
+        ? ('已清空 ' + data.cleared_count + ' 条历史日程')
+        : '已清空扫描缓存，重新扫描后只记录新内容');
+    } catch (error) {
+      toast('清空失败：' + error.message, 'error');
+    } finally {
+      state.busy = false;
+      disarmClear();
+      state.recordsSig = '';
+      renderRecords();
+      syncControls();
+    }
+  });
+
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) poll();
   });
 
   // 先渲染骨架，再拉取真实数据
   renderSources();
+  renderRecords();
   applyMode();
   poll();
 })();

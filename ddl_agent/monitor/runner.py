@@ -15,6 +15,7 @@ from ..models import DeadlineCandidate, ResolvedRecord
 from ..settings import TZ
 from ..writer.xlsx_writer import XlsxWriter
 from ..output import PhoneCalendarWriter, export_outputs
+from ..records import OVERRIDES_FILENAME, apply_overrides, load_overrides
 from .config import MonitorConfig, MonitorSource, source_display_name
 from .cursor import (
     CandidateStore,
@@ -156,7 +157,9 @@ def run_cycle(config: MonitorConfig, config_path: str | Path | None = None,
     candidates = _active_candidates(config, candidate_store, message_store)
     clusters = Deduplicator().cluster(candidates)
     outcome = components["resolver"].resolve(clusters, plan=None, retrieval=None)
-    result.records = outcome.records
+    # 人工删除/修改/确认优先于自动解析结果，重扫后仍然生效
+    overrides = load_overrides(state / OVERRIDES_FILENAME)
+    result.records = apply_overrides(outcome.records, overrides)
 
     try:
         writer = XlsxWriter(out / "deadlines.xlsx")
