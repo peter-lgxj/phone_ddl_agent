@@ -1,9 +1,9 @@
-"""驱动选择：uiautomator2 优先，Android 17 等 RPC 不可用时自动回退到 adb dump。
+"""驱动选择：默认直接使用 adb_dump，不再尝试 uiautomator2。
 
 ``SCREEN_DRIVER`` 取值：
-- ``auto``（默认）：先试 uiautomator2；未安装该模块、或探测失败属于兼容性问题时回退 adb_dump
+- ``adb_dump``（默认）：直接使用系统 uiautomator dump + screencap
+- ``auto``：显式启用时才先试 uiautomator2；未安装或兼容性探测失败时回退 adb_dump
 - ``uiautomator2``：强制 u2；失败时给出可执行的错误提示，不静默回退
-- ``adb_dump``：强制使用 ADB 回退驱动
 """
 
 from __future__ import annotations
@@ -23,8 +23,8 @@ DRIVER_ALIASES = {
 
 
 def resolve_driver_mode(mode: str | None = None) -> str:
-    value = (mode if mode is not None else getattr(config, "SCREEN_DRIVER", "auto"))
-    key = str(value or "auto").strip().lower().replace("-", "_")
+    value = (mode if mode is not None else getattr(config, "SCREEN_DRIVER", "adb_dump"))
+    key = str(value or "adb_dump").strip().lower().replace("-", "_")
     if key not in DRIVER_ALIASES:
         raise ValueError(
             f"未知的 SCREEN_DRIVER「{value}」，可选：auto / uiautomator2 / adb_dump"
@@ -33,7 +33,7 @@ def resolve_driver_mode(mode: str | None = None) -> str:
 
 
 def create_phone_controller(locator, mode: str | None = None):
-    """按配置创建控制器；auto 模式在 u2 缺失或兼容性错误时回退 ADB。"""
+    """按配置创建控制器；默认 adb_dump，只有显式 auto 才尝试 u2 并在失败时回退。"""
     resolved = resolve_driver_mode(mode)
     if resolved == "adb_dump":
         return AdbDumpController(locator)

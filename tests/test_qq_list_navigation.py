@@ -370,6 +370,28 @@ def test_qq_search_entry_prefers_ocr_text(tmp_path):
     assert action["localization_source"] == "ocr"
 
 
+def test_qq_ocr_fallback_waits_while_rule_search_is_active(tmp_path):
+    """规则正在搜索时，OCR 兜底不能把 QQ 搜索页当残留页退回列表。"""
+    agent = _agent(tmp_path, [
+        {"text": "取消", "center": (985, 196)},
+        {"text": "搜索指定内容", "center": (400, 320)},
+        {"text": "最近搜索", "center": (120, 500)},
+    ])
+    agent._rule_state = {"search_stage": "entry", "search_attempted": True}
+    memory = TaskMemory("打开QQ。先看首屏列表里有没有「2026 计算机班级群」")
+
+    first = agent._ocr_list_navigate(memory)
+    second = agent._ocr_list_navigate(memory)
+    third = agent._ocr_list_navigate(memory)
+
+    assert first["action_type"] == "wait"
+    assert second["action_type"] == "wait"
+    assert third is None
+    assert all(
+        (item or {}).get("action_type") != "back" for item in (first, second, third)
+    )
+
+
 class _FakeDetector:
     def __init__(self, boxes):
         self.boxes = boxes
@@ -469,6 +491,34 @@ def test_wechat_search_page_without_cancel_still_types(tmp_path):
 
     assert action["action_type"] == "type"
     assert action["rule"]["name"] == "ocr_search_type"
+
+
+def test_wechat_current_search_page_types_target(tmp_path):
+    """新版微信搜索页（搜索本地或网络结果 / 最近在搜 / 大家在搜）也要能输入目标。"""
+    agent = _wechat_agent(tmp_path, [
+        {"text": "搜索本地或网络结果", "center": (540, 190)},
+        {"text": "最近在搜", "center": (120, 420)},
+        # 真机 OCR 会把「大家在搜」读成「六大家在搜」，按子串仍应命中
+        {"text": "六大家在搜", "center": (120, 900)},
+    ])
+
+    action = agent._ocr_list_navigate(
+        TaskMemory("打开微信。先看首屏列表里有没有「LLM小组」"))
+
+    assert action["action_type"] == "type"
+    assert action["text"] == "LLM小组"
+    assert action["search_input"] is True
+    assert action["rule"]["name"] == "ocr_search_type"
+
+
+def test_wechat_current_search_page_top_is_not_chat_title():
+    """搜索页顶部的「搜索本地或网络结果」不能当成会话标题。"""
+    entries = [
+        ("搜索本地或网络结果", {"center": (540, 190)}),
+        ("最近在搜", {"center": (120, 420)}),
+    ]
+
+    assert screen_agent._wechat_chat_page(entries, 2374) is False
 
 
 def test_wechat_search_page_taps_exact_result_row(tmp_path):

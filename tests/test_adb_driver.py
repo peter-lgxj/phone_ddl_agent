@@ -605,6 +605,32 @@ def test_resolve_driver_mode_aliases_and_invalid():
         phone_driver.resolve_driver_mode("magic")
 
 
+def test_default_driver_is_adb_dump_without_touching_u2(monkeypatch):
+    """未显式设置 SCREEN_DRIVER 时直接走 adb_dump，不实例化 u2。"""
+    calls = []
+
+    class BrokenU2:
+        def __init__(self, locator):
+            calls.append("u2")
+            raise AssertionError("default mode must not touch uiautomator2")
+
+    class FakeAdb:
+        kind = "adb_dump"
+
+        def __init__(self, locator):
+            calls.append("adb")
+            self.locator = locator
+
+    monkeypatch.setattr(phone_driver, "PhoneController", BrokenU2)
+    monkeypatch.setattr(phone_driver, "AdbDumpController", FakeAdb)
+    monkeypatch.setattr(phone_driver.config, "SCREEN_DRIVER", "adb_dump")
+
+    controller = phone_driver.create_phone_controller(object())
+
+    assert controller.kind == "adb_dump"
+    assert calls == ["adb"]
+
+
 def test_auto_mode_falls_back_on_compatibility_error(monkeypatch):
     class BrokenU2:
         def __init__(self, locator):
@@ -619,7 +645,7 @@ def test_auto_mode_falls_back_on_compatibility_error(monkeypatch):
     monkeypatch.setattr(phone_driver, "PhoneController", BrokenU2)
     monkeypatch.setattr(phone_driver, "AdbDumpController", FakeAdb)
 
-    controller = phone_driver.create_phone_controller(object())
+    controller = phone_driver.create_phone_controller(object(), mode="auto")
     assert controller.kind == "adb_dump"
 
 
@@ -649,7 +675,7 @@ def test_auto_mode_falls_back_when_u2_module_missing(monkeypatch, capsys):
     monkeypatch.setattr(phone_driver, "PhoneController", MissingU2)
     monkeypatch.setattr(phone_driver, "AdbDumpController", FakeAdb)
 
-    controller = phone_driver.create_phone_controller(object())
+    controller = phone_driver.create_phone_controller(object(), mode="auto")
     assert controller.kind == "adb_dump"
     out = capsys.readouterr().out
     assert "未安装 uiautomator2，使用 adb_dump" in out

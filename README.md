@@ -185,11 +185,12 @@ On a physical OPPO PLJ110 / Android 17 / 1080×2374, `uiautomator2` 3.7.1 throws
   records that the error is unchanged after upgrading from 3.3.1 to 3.7.1, and is still open. **No released version currently fixes Android 17**.
 - **Version floor**: `requirements.txt` says `uiautomator2>=3.7.1`. This is the measured baseline for non-Android-17 devices;
   on Android 17 it fails even though the floor is satisfied, and the fallback driver must be used.
-- **Criteria**: `SCREEN_DRIVER=auto` (the default) first calls `u2.connect()` and reads `device.info`;
-  a connection failure (no adb / not authorized) still returns the original connection error, and only "connected but RPC unavailable"
+- **Criteria**: `SCREEN_DRIVER=adb_dump` is the default, so startup uses `adb shell uiautomator dump` +
+  `screencap` directly and **does not probe uiautomator2 at all**.
+  Set `SCREEN_DRIVER=auto` explicitly to first call `u2.connect()` and read `device.info`; a connection failure
+  (no adb / not authorized) still returns the original connection error, and only "connected but RPC unavailable"
   (`ApplicationSharedMemory`, SDK 37 or a `device.info` exception) falls back to `adb_dump`.
-  `SCREEN_DRIVER=uiautomator2` forces u2 and, when incompatible, gives an explicit error containing the issue link and the fallback command;
-  `SCREEN_DRIVER=adb_dump` forces the fallback.
+  `SCREEN_DRIVER=uiautomator2` forces u2 and, when incompatible, gives an explicit error containing the issue link and the fallback command.
 
 ### Choosing Between the Two Drivers
 
@@ -206,17 +207,17 @@ On a physical OPPO PLJ110 / Android 17 / 1080×2374, `uiautomator2` 3.7.1 throws
 | u2-only capabilities | XPath, `set_text`, persistent session | not supported; the current `ScreenAgent` does not depend on them |
 
 ```powershell
-# Recommended: auto-detect, Android 17 falls back automatically
+# Default: adb_dump, no uiautomator2 probe
 python run.py
 
-# Force the fallback (known u2 failure, or for A/B)
-$env:SCREEN_DRIVER="adb_dump"; python run.py
+# Explicit opt-in: try u2 first and fall back on Android 17
+$env:SCREEN_DRIVER="auto"; python run.py
 
 # Force u2 (for troubleshooting; on Android 17 this yields the explicit error)
 $env:SCREEN_DRIVER="uiautomator2"; python run.py
 ```
 
-When a fallback happens:
+When `auto` falls back, or when the default `adb_dump` driver is used:
 
 - `runs/<run>/step_NNN.json` writes `"driver": "adb_dump"` at the top level;
 - at the end of the task, `usage_summary.json` writes `driver` / `driver_mode` / `full_pipeline` /
@@ -302,7 +303,7 @@ Models and behaviour switches are centralized in `config.py`; `.env` holds only 
 | `MAX_STEPS` / `STEP_RETRIES` | Maximum number of steps (default 30, overridable with the environment variable of the same name) and the retry count for a failed step. Steps are counted per **model request**: one response that returns several consecutive actions in the `actions` array still counts as one step |
 | `MAX_ACTIONS_PER_STEP` | Maximum number of consecutive actions accepted from one response, default 3; anything beyond is truncated. Actions execute in order, and `step_NNN.json` records `action_type="sequence"` and the `actions` array |
 | `READ_ONLY_MODE` | Read-only guard, on by default: rejects `send` / `press_enter` / `type`; forced on for monitor production screen reading; can be set to 0 when running task scripts standalone |
-| `SCREEN_DRIVER` | Screen driver: `auto` (default, automatically falls back to `adb_dump` when u2 is unavailable) / `uiautomator2` (force u2, explicit error on failure) / `adb_dump` (Android 17 fallback) |
+| `SCREEN_DRIVER` | Screen driver: `adb_dump` (default, no uiautomator2 probe) / `auto` (explicit opt-in: try u2, fall back on incompatibility) / `uiautomator2` (force u2, explicit error on failure) |
 | `LLM_TEMPERATURE` | Temperature for decision and observation calls, default 0.0, keeping repeated experiments comparable |
 | `ENABLE_SEMANTIC_ANALYSIS` | Semantic analysis (one text-only request per step), off by default; set to 1 to enable the ablation comparison |
 | `COMPLETION_CHECK` | Completion detection: `decision` (default, reads `task_done` from the decision response) / `every_step` (old behaviour, an extra image request every step) / `off` |
